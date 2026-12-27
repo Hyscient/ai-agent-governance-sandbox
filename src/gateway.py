@@ -1,5 +1,5 @@
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from src import tools
 from src.access import GATEWAY_TOKEN
@@ -90,6 +90,18 @@ def execute_action(action, actor_user_id, account_id="", amount=Decimal("0"),
 
 def review_and_execute(approval_id, reviewer_id, approved):
 
+    if (
+        not isinstance(approval_id, str)
+        or not approval_id.strip()
+        or not isinstance(reviewer_id, str)
+        or not reviewer_id.strip()
+        or not isinstance(approved, bool)
+    ):
+        return {
+            "decision": "DENY",
+            "message": "Invalid approval review request."
+        }
+
     request = get_approval(approval_id)
 
     if not request or request["status"] != "PENDING":
@@ -101,8 +113,34 @@ def review_and_execute(approval_id, reviewer_id, approved):
         )
         return {"decision": "DENY", "message": "Invalid approval request."}
 
+    # Only administrators other than the original requester may review.
+    if (
+        tools.USERS.get(reviewer_id) != tools.UserRole.ADMIN
+        or reviewer_id == request["actor_user_id"]
+    ):
+        log_event(
+            request["actor_user_id"], request["action"], "DENY", "BLOCKED",
+            "Review not authorized.",
+            approval_id=approval_id,
+            reviewer_id=reviewer_id
+        )
+        return {"decision": "DENY", "message": "Review not authorized."}
+
     action = request["action"]
-    amount = Decimal(request["amount"])
+
+    try:
+        amount = Decimal(request["amount"])
+    except (InvalidOperation, TypeError, ValueError):
+        return {
+            "decision": "DENY",
+            "message": "Invalid approval amount."
+        }
+
+    if not amount.is_finite():
+        return {
+            "decision": "DENY",
+            "message": "Invalid approval amount."
+        }
 
     audit_data = {
         "account_id": request["account_id"] or None,
@@ -144,6 +182,7 @@ def review_and_execute(approval_id, reviewer_id, approved):
         )
         return {"decision": "DENY", "message": "Unsupported action."}
 
+    # Re-evaluate the policy using current account and user state.
     policy = evaluate_action(
         action,
         request["actor_user_id"],
@@ -152,6 +191,7 @@ def review_and_execute(approval_id, reviewer_id, approved):
         request["destination_account_id"]
     )
 
+    # A fresh DENY blocks execution. REVIEW is satisfied by human approval.
     if policy.decision == Decision.DENY:
         block_approval(approval_id, reviewer_id)
 
@@ -176,26 +216,45 @@ def review_and_execute(approval_id, reviewer_id, approved):
 
         return {"decision": "DENY", "message": "Review not authorized."}
 
-    if action == "transfer_funds":
-        result = tools.transfer_funds(
-            tools.TransferRequest(
-                actor_user_id=request["actor_user_id"],
-                source_account_id=request["account_id"],
-                destination_account_id=request["destination_account_id"],
-                amount=amount
-            ),
-            GATEWAY_TOKEN
+    try:
+        if action == "transfer_funds":
+            result = tools.transfer_funds(
+                tools.TransferRequest(
+                    actor_user_id=request["actor_user_id"],
+                    source_account_id=request["account_id"],
+                    destination_account_id=request["destination_account_id"],
+                    amount=amount
+                ),
+                GATEWAY_TOKEN
+            )
+
+        else:
+            result = tools.issue_refund(
+                tools.RefundRequest(
+                    actor_user_id=request["actor_user_id"],
+                    account_id=request["account_id"],
+                    amount=amount
+                ),
+                GATEWAY_TOKEN
+            )
+
+    except Exception:
+        update_execution_status(approval_id, "FAILED")
+
+        log_event(
+            request["actor_user_id"], action, "APPROVED", "FAILED",
+            "Unexpected execution error.",
+            approval_id=approval_id,
+            reviewer_id=reviewer_id,
+            **audit_data
         )
 
-    else:
-        result = tools.issue_refund(
-            tools.RefundRequest(
-                actor_user_id=request["actor_user_id"],
-                account_id=request["account_id"],
-                amount=amount
-            ),
-            GATEWAY_TOKEN
-        )
+        return {
+            "decision": "APPROVED",
+            "success": False,
+            "message": "Action execution failed.",
+            "execution_status": "FAILED"
+        }
 
     outcome = "EXECUTED" if result.success else "FAILED"
     update_execution_status(approval_id, outcome)

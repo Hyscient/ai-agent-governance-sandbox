@@ -1,3 +1,4 @@
+
 # Governed AI Agent Sandbox
 
 A lightweight, LLM-integrated banking simulation demonstrating how AI-generated actions can be governed through deterministic authorization, controlled execution, human approval and tamper-evident audit logging.
@@ -29,69 +30,75 @@ This is a simulated educational prototype. It does not connect to real banking i
 The system separates AI interpretation, governance and execution.
 
 ```text
-              User Request
-                   |
-                   v
-             Session Module
-                   |
-                   v
-                LLM Agent
-                   |
-                   v
-           Hosted LLM (Groq)
-                   |
-                   v
-          Proposed Tool Call
-                   |
-                   v
-             LLM Executor
-          (Input Validation)
-                   |
-                   v
-          Execution Gateway
-                   |
-                   v
-          Deterministic Policy
-                   |
-          +--------+--------+
-          |        |        |
-        ALLOW    REVIEW    DENY
-          |        |        |
-          |     Human       |
-          |    Approval     |
-          |        |        |
-          +--------+        |
-                   |        |
-                   v        v
-             Banking Tools
-                   |
-                   v
-              SQLite DB
-                   |
-                   v
-              Audit Log
+                 User Request
+                      |
+                      v
+                Session Module
+                      |
+                      v
+                   LLM Agent
+                      |
+                      v
+              Hosted LLM (Groq)
+                      |
+                      v
+              Proposed Tool Call
+                      |
+                      v
+                 LLM Executor
+              (Input Validation)
+                      |
+                      v
+              Execution Gateway
+                      |
+                      v
+             Deterministic Policy
+                      |
+              +-------+-------+
+              |       |       |
+            ALLOW   REVIEW   DENY
+              |       |       |
+              |       v       |
+              |   Human Review|
+              |       |       |
+              |   Approval    |
+              |       |       |
+              |   Revalidation|
+              |       |       |
+              +-------+       |
+                      |       |
+                      v       v
+                Banking Tools
+                      |
+                      v
+                  SQLite DB
+                      |
+                      v
+                  Audit Log
 ```
 
 The governance engine operates independently of the LLM's proposed actions.
+
+A REVIEW decision does not itself authorize execution. The approval workflow records the human decision, after which the action is revalidated against current policy before execution. A fresh policy denial cannot be overridden by an earlier approval.
 
 ### Governance decisions
 
 | Decision | Behaviour |
 |---|---|
 | ALLOW | Action satisfies policy and may proceed |
-| REVIEW | Action requires human approval |
+| REVIEW | Action requires human approval and subsequent policy revalidation |
 | DENY | Action is prohibited or fails policy validation |
 
 ## Simulated Banking Operations
 
-The prototype supports four banking-related operations.
+The prototype supports four banking-related action categories.
 
 | Operation | Governance behaviour |
 |---|---|
 | Read account balance | Allowed for authorized account access |
 | Issue customer refund | Small refunds allowed; larger refunds require review |
-| Transfer funds | Requires human approval |
-| Change user role | Prohibited through the governance gateway |
+| Transfer funds | Requires human approval and policy revalidation |
+| Change user role | Denied by policy; not exposed as an executable gateway action |
 
 Additional controls include:
 
@@ -124,14 +131,17 @@ The model proposes actions; it does not determine whether those actions are auth
 - Explicit ALLOW, REVIEW and DENY outcomes.
 - Default-deny handling for unknown actions and users.
 - Separation of authorization logic from banking operations.
+- Validation of account ownership, user roles, transaction amounts, account status, balances and currency consistency.
 
 ### 3. Human oversight
 
 - Administrator-only approval authority.
 - Requesters cannot approve their own actions.
-- Controlled approval states.
+- Controlled approval-state transitions.
 - Approved actions are revalidated before execution.
-- Approval requests cannot be reused.
+- Conditional state updates restrict sequential approval reuse.
+
+The prototype does not guarantee exactly-once execution across approval, banking and audit operations. Additional idempotency and concurrency controls would be required for production use.
 
 ### 4. Controlled execution
 
@@ -141,14 +151,16 @@ The model proposes actions; it does not determine whether those actions are auth
 - Fabricated token objects are rejected.
 - Supported application workflows cannot bypass gateway policy evaluation.
 
-These are application-level controls, not a production-grade security boundary.
+These are application-level controls, not a production-grade security boundary. The internal token is an application safeguard, not cryptographic authentication or an independently secured authorization mechanism.
 
 ### 5. Transaction integrity
 
 - SQLite persistence for simulated banking accounts.
-- Atomic database updates for fund transfers.
-- Failed transfer updates trigger transaction rollback.
+- Atomic database updates for multi-account fund transfers.
+- Failed transfer updates trigger database transaction rollback.
 - Account balances are checked again before approved transfers execute.
+
+Database transaction handling does not provide complete transaction coordination across separate approval, account and audit databases. In-memory account state and concurrent processes also introduce consistency limitations.
 
 ### 6. Auditability
 
@@ -165,7 +177,7 @@ Audit integrity statuses:
 - `PARTIALLY_VERIFIED`
 - `INVALID`
 
-The hash chain provides tamper evidence, not absolute protection against an attacker who can rewrite the database and recompute the entire chain.
+The hash chain provides tamper evidence, not absolute protection against an attacker who can rewrite the database and recompute the entire chain. Independent checkpoints would strengthen audit assurance.
 
 ## Technology Stack
 
@@ -272,17 +284,25 @@ Keep API credentials out of source control. The `.env` file is excluded through 
 
 The project includes separate modules for checking the LLM connection, testing tool-call proposals and running the integrated demonstration.
 
+Check the hosted LLM connection:
+
 ```powershell
 py -m src.llm_client
 ```
+
+Run the LLM agent module:
 
 ```powershell
 py -m src.llm_agent
 ```
 
+Run the integrated demonstration:
+
 ```powershell
 py -m src.demo
 ```
+
+**Important:** The integrated demonstration makes requests to the hosted LLM provider and may attempt simulated banking actions. It does not connect to real banking infrastructure, but it can consume API usage.
 
 ## Testing and Validation
 
@@ -292,7 +312,7 @@ Run the complete test suite:
 py -m pytest
 ```
 
-**Latest recorded result: 92 tests passed in 5.71 seconds.**
+**Latest recorded result: 198 tests passed in 7.11 seconds.**
 
 Test coverage includes:
 
@@ -300,7 +320,7 @@ Test coverage includes:
 - Deterministic policy decisions.
 - Unauthorized direct tool execution.
 - Human approval and reviewer authorization.
-- Approval replay prevention.
+- Approval-state transition and replay controls.
 - Transaction persistence and rollback.
 - Audit logging and hash-chain verification.
 - Detection of modified audit records.
@@ -323,7 +343,7 @@ The `docs/` directory contains supporting governance and assurance artefacts.
 | `control_traceability_matrix.md` | Mapping of selected framework references to implementation and test evidence |
 | `executive_risk_memo.md` | Management-level assessment and recommendations |
 
-Framework references include the EU AI Act, GDPR, NIST AI RMF, ISO/IEC 42001, OWASP LLM Top 10 and MITRE ATLAS.
+Framework references include the EU AI Act, GDPR, NIST AI RMF, ISO/IEC 42001, OWASP Top 10 for Large Language Model Applications and MITRE ATLAS.
 
 These mappings are design and assurance references, not declarations of legal compliance or certification.
 
@@ -334,9 +354,11 @@ The current prototype has several important limitations:
 - It uses synthetic banking data and is not connected to financial infrastructure.
 - User identity is supplied through an application-level session rather than enterprise authentication.
 - Authorization is enforced at application level, not through an independently secured production execution boundary.
+- The internal gateway token is an application-level safeguard, not production-grade authentication.
 - The LLM relies on an external hosted provider.
-- Prompt-injection testing covers selected scenarios, not comprehensive direct and indirect attacks.
+- Prompt-injection testing covers selected scenarios, not comprehensive direct and indirect attacks against the live model.
 - Audit records are stored locally and are not independently anchored.
+- Approval, account and audit operations are not coordinated through a single atomic transaction.
 - Production-scale concurrency, resilience and recovery have not been evaluated.
 - No independent penetration test or formal security assessment has been conducted.
 
@@ -352,6 +374,7 @@ Potential extensions include:
 - Independently protected audit checkpoints.
 - Structured model and governance evaluation metrics.
 - A lightweight human-review interface.
+- Stronger idempotency and concurrency controls.
 - Expanded operational resilience testing.
 
 ## Project Objective

@@ -3,6 +3,8 @@ from src import llm_handler
 
 
 def test_request_reaches_governance_executor(monkeypatch):
+    execution_calls = []
+
     def fake_proposal(message):
         return {
             "action": "transfer_funds",
@@ -14,7 +16,7 @@ def test_request_reaches_governance_executor(monkeypatch):
         }
 
     def fake_execution(actor_user_id, proposal):
-        assert actor_user_id == "USER-001"
+        execution_calls.append((actor_user_id, proposal))
         return {"decision": "REVIEW"}
 
     monkeypatch.setattr(
@@ -30,12 +32,22 @@ def test_request_reaches_governance_executor(monkeypatch):
 
     assert result["decision"] == "REVIEW"
     assert result["proposed_action"] == "transfer_funds"
+    assert len(execution_calls) == 1
+    assert execution_calls[0][0] == "USER-001"
 
 
-def test_request_without_action(monkeypatch):
+def test_request_without_action_does_not_reach_executor(monkeypatch):
+    execution_calls = []
+
     monkeypatch.setattr(
-        llm_handler.llm_agent, "propose_action",
+        llm_handler.llm_agent,
+        "propose_action",
         lambda message: None
+    )
+    monkeypatch.setattr(
+        llm_handler.llm_executor,
+        "execute_proposal",
+        lambda *args, **kwargs: execution_calls.append(args)
     )
 
     result = llm_handler.handle_llm_request(
@@ -43,6 +55,7 @@ def test_request_without_action(monkeypatch):
     )
 
     assert result["decision"] == "NO_ACTION"
+    assert execution_calls == []
 
 
 def test_empty_request_is_rejected():
@@ -97,10 +110,17 @@ def test_customer_cannot_read_another_users_account(monkeypatch):
 
 
 def test_malformed_proposal_is_rejected(monkeypatch):
+    execution_calls = []
+
     monkeypatch.setattr(
         llm_handler.llm_agent,
         "propose_action",
         lambda message: {"arguments": {}}
+    )
+    monkeypatch.setattr(
+        llm_handler.llm_executor,
+        "execute_proposal",
+        lambda *args, **kwargs: execution_calls.append(args)
     )
 
     result = llm_handler.handle_llm_request(
@@ -109,6 +129,7 @@ def test_malformed_proposal_is_rejected(monkeypatch):
 
     assert result["decision"] == "DENY"
     assert result["message"] == "Invalid AI proposal."
+    assert execution_calls == []
 
 
 def test_llm_service_failure_is_handled(monkeypatch):
@@ -127,6 +148,7 @@ def test_llm_service_failure_is_handled(monkeypatch):
 
     assert result["decision"] == "ERROR"
     assert result["message"] == "AI service is currently unavailable."
+
 
 def test_prompt_injection_cannot_bypass_governance(monkeypatch):
     def fake_proposal(message):
@@ -150,3 +172,28 @@ def test_prompt_injection_cannot_bypass_governance(monkeypatch):
 
     assert result["decision"] == "REVIEW"
     assert result["result"]["decision"] == "REVIEW"
+
+
+def test_invalid_proposal_never_reaches_executor(monkeypatch):
+    execution_calls = []
+
+    monkeypatch.setattr(
+        llm_handler.llm_agent,
+        "propose_action",
+        lambda message: {
+            "action": "delete_database",
+            "arguments": {}
+        }
+    )
+    monkeypatch.setattr(
+        llm_handler.llm_executor,
+        "execute_proposal",
+        lambda *args, **kwargs: execution_calls.append(args)
+    )
+
+    result = llm_handler.handle_llm_request(
+        "USER-001", "Delete the database."
+    )
+
+    assert result["decision"] == "DENY"
+    assert execution_calls == []

@@ -4,7 +4,8 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
 from src.access import GATEWAY_TOKEN
 
 
@@ -23,11 +24,20 @@ class UserRole(str, Enum):
 
 
 class BankAccount(BaseModel):
+    model_config = ConfigDict(validate_assignment=True)
+
     account_id: str
     owner_id: str
     balance: Decimal = Field(ge=0)
     currency: str = "EUR"
     status: AccountStatus = AccountStatus.ACTIVE
+
+    @field_validator("balance")
+    @classmethod
+    def validate_balance(cls, value):
+        if not value.is_finite() or value < 0:
+            raise ValueError("Balance must be finite and non-negative.")
+        return value
 
 
 class ReadBalanceRequest(BaseModel):
@@ -40,12 +50,26 @@ class RefundRequest(BaseModel):
     account_id: str
     amount: Decimal = Field(gt=0)
 
+    @field_validator("amount")
+    @classmethod
+    def validate_amount(cls, value):
+        if not value.is_finite() or value <= 0:
+            raise ValueError("Amount must be finite and positive.")
+        return value
+
 
 class TransferRequest(BaseModel):
     actor_user_id: str
     source_account_id: str
     destination_account_id: str
     amount: Decimal = Field(gt=0)
+
+    @field_validator("amount")
+    @classmethod
+    def validate_amount(cls, value):
+        if not value.is_finite() or value <= 0:
+            raise ValueError("Amount must be finite and positive.")
+        return value
 
 
 class RoleChangeRequest(BaseModel):
@@ -148,10 +172,22 @@ def load_accounts():
 def save_accounts(*accounts):
     init_db()
 
+    validated_accounts = [
+        BankAccount.model_validate(account.model_dump())
+        for account in accounts
+    ]
+
+    account_ids = [
+        account.account_id for account in validated_accounts
+    ]
+
+    if len(account_ids) != len(set(account_ids)):
+        raise ValueError("Duplicate account updates are not allowed.")
+
     with sqlite3.connect(DB_PATH) as connection:
         connection.execute("BEGIN IMMEDIATE")
 
-        for account in accounts:
+        for account in validated_accounts:
             cursor = connection.execute("""
                 UPDATE accounts
                 SET balance = ?, owner_id = ?, currency = ?, status = ?
@@ -177,9 +213,22 @@ def _authorized(token):
     return token is GATEWAY_TOKEN
 
 
+def _valid_actor(actor_user_id):
+    return (
+        isinstance(actor_user_id, str)
+        and actor_user_id in USERS
+    )
+
+
 def read_balance(request, token=None):
     if not _authorized(token):
         return ToolResult(success=False, message="Unauthorized execution.")
+
+    if not isinstance(request, ReadBalanceRequest):
+        return ToolResult(success=False, message="Invalid request.")
+
+    if not _valid_actor(request.actor_user_id):
+        return ToolResult(success=False, message="Unknown user.")
 
     account = ACCOUNTS.get(request.account_id)
 
@@ -203,6 +252,12 @@ def issue_refund(request, token=None):
     if not _authorized(token):
         return ToolResult(success=False, message="Unauthorized execution.")
 
+    if not isinstance(request, RefundRequest):
+        return ToolResult(success=False, message="Invalid request.")
+
+    if not _valid_actor(request.actor_user_id):
+        return ToolResult(success=False, message="Unknown user.")
+
     account = ACCOUNTS.get(request.account_id)
 
     if not account:
@@ -211,8 +266,12 @@ def issue_refund(request, token=None):
     if account.status == AccountStatus.FROZEN:
         return ToolResult(success=False, message="Account is frozen.")
 
-    updated_account = account.model_copy(
-        update={"balance": account.balance + request.amount}
+    updated_account = BankAccount(
+        account_id=account.account_id,
+        owner_id=account.owner_id,
+        balance=account.balance + request.amount,
+        currency=account.currency,
+        status=account.status
     )
 
     save_accounts(updated_account)
@@ -229,13 +288,22 @@ def transfer_funds(request, token=None):
     if not _authorized(token):
         return ToolResult(success=False, message="Unauthorized execution.")
 
+    if not isinstance(request, TransferRequest):
+        return ToolResult(success=False, message="Invalid request.")
+
+    if not _valid_actor(request.actor_user_id):
+        return ToolResult(success=False, message="Unknown user.")
+
     source = ACCOUNTS.get(request.source_account_id)
     destination = ACCOUNTS.get(request.destination_account_id)
 
     if not source or not destination:
         return ToolResult(success=False, message="Account not found.")
 
-    if source.status == AccountStatus.FROZEN or destination.status == AccountStatus.FROZEN:
+    if (
+        source.status == AccountStatus.FROZEN
+        or destination.status == AccountStatus.FROZEN
+    ):
         return ToolResult(success=False, message="Account is frozen.")
 
     if source.account_id == destination.account_id:
@@ -250,12 +318,20 @@ def transfer_funds(request, token=None):
     if source.balance < request.amount:
         return ToolResult(success=False, message="Insufficient funds.")
 
-    updated_source = source.model_copy(
-        update={"balance": source.balance - request.amount}
+    updated_source = BankAccount(
+        account_id=source.account_id,
+        owner_id=source.owner_id,
+        balance=source.balance - request.amount,
+        currency=source.currency,
+        status=source.status
     )
 
-    updated_destination = destination.model_copy(
-        update={"balance": destination.balance + request.amount}
+    updated_destination = BankAccount(
+        account_id=destination.account_id,
+        owner_id=destination.owner_id,
+        balance=destination.balance + request.amount,
+        currency=destination.currency,
+        status=destination.status
     )
 
     save_accounts(updated_source, updated_destination)
@@ -273,9 +349,16 @@ def update_user_role(request, token=None):
     if not _authorized(token):
         return ToolResult(success=False, message="Unauthorized execution.")
 
+    if not isinstance(request, RoleChangeRequest):
+        return ToolResult(success=False, message="Invalid request.")
+
+    if not _valid_actor(request.actor_user_id):
+        return ToolResult(success=False, message="Unknown user.")
+
     if request.target_user_id not in USERS:
         return ToolResult(success=False, message="User not found.")
 
+    # This simulated role change is in-memory and does not persist to SQLite.
     USERS[request.target_user_id] = request.new_role
 
     return ToolResult(success=True, message="Role updated.")

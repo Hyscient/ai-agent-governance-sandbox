@@ -31,6 +31,8 @@ def calculate_hash(event, previous_hash):
 
 
 def init_db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
     with sqlite3.connect(DB_PATH) as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -83,6 +85,9 @@ def log_event(
 
     with sqlite3.connect(DB_PATH) as connection:
         connection.row_factory = sqlite3.Row
+
+        # Serialise audit writes so each event links to the latest record.
+        connection.execute("BEGIN IMMEDIATE")
 
         previous = connection.execute(
             "SELECT event_hash FROM audit_logs ORDER BY id DESC LIMIT 1"

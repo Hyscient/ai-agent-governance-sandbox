@@ -1,3 +1,4 @@
+
 # AI Agent Governance Risk Register
 
 ## 1. Purpose
@@ -32,6 +33,8 @@ Risk levels are determined using this matrix:
 
 These ratings are qualitative prototype assessments, not measured incident probabilities.
 
+Initial risk represents the assessed exposure before considering the documented controls. Residual risk represents the remaining exposure after considering existing controls and their limitations.
+
 ## 3. Risk Register
 
 | ID | Risk | Likelihood | Impact | Initial Risk |
@@ -61,12 +64,13 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Administrator exception for account access.
 - Frozen-account restrictions.
 - Automated cross-customer access tests.
+- Centralized execution through the gateway.
 
-**Test evidence:** A test verifies that USER-001 cannot read another customer's account.
+**Test evidence:** Automated tests verify that a customer cannot access another customer's account through the supported gateway workflow.
 
 **Further improvement:** Introduce production-grade authenticated identity management and more granular permissions.
 
-**Residual risk:** Low within tested application workflows. External authentication is not implemented.
+**Residual risk:** Low within tested application workflows. External authentication is not implemented, and the banking tools do not independently enforce account ownership if invoked outside the intended gateway workflow.
 
 ### R02 — Unauthorized Financial Transactions
 
@@ -80,10 +84,11 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Frozen-account restrictions.
 - Central execution gateway.
 - Human approval for sensitive transfers.
+- Validation of transaction requests before execution.
 
 **Further improvement:** Add configurable transaction limits, monitoring and independent authorization controls.
 
-**Residual risk:** Medium.
+**Residual risk:** Medium. The controls are demonstrated within the application workflow, but the prototype lacks production-grade identity management, independent transaction authorization and concurrency protection.
 
 ### R03 — Human Approval Bypass
 
@@ -95,23 +100,30 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Banking tools require the gateway authorization token.
 - Direct tool calls without the expected token are rejected.
 - Approval status is checked before execution.
+- Approved actions are revalidated against current policy.
 
 **Further improvement:** Strengthen identity verification and enforce authorization at a trusted service boundary. The current in-process token mechanism is an application-level safeguard, not a production security boundary.
 
-**Residual risk:** Medium.
+**Residual risk:** Medium. The supported application workflow enforces approval, but an attacker with unrestricted access to the Python process could potentially bypass application-level assumptions.
 
 ### R04 — Approval Replay or Duplicate Execution
 
 **Description:** An approved transaction is submitted again to trigger duplicate execution.
 
 **Existing controls:**
-- Approval status is checked before review.
-- Conditional database updates prevent reuse of completed approval requests.
+- Approval status is checked before review and execution.
+- Conditional database updates restrict state transitions.
+- Completed approval requests cannot be reused through the normal workflow.
 - Automated approval workflow tests.
+- Execution status is recorded separately from approval status.
 
-**Further improvement:** Introduce idempotency keys and transaction-level concurrency controls.
+**Further improvement:**
+- Introduce idempotency keys.
+- Add transaction-level concurrency controls.
+- Strengthen consistency between approval and account databases.
+- Test simultaneous approval and execution attempts.
 
-**Residual risk:** Low within the tested sequential application workflow. Concurrent execution requires further assessment.
+**Residual risk:** Medium. Conditional approval-state updates provide protection against sequential reuse, but the prototype does not guarantee exactly-once execution across approval and banking operations. Concurrent execution and failures between separate database operations require further assessment.
 
 ### R05 — Excessive User Privileges
 
@@ -124,11 +136,11 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Requester and reviewer separation.
 - Automated privilege-escalation test coverage.
 
-**Test evidence:** A test verifies that a customer cannot change a user's role through the application workflow.
+**Test evidence:** Automated tests verify that a customer cannot change a user's role through the supported application workflow.
 
 **Further improvement:** Implement a formal role-permission matrix and externally managed identity lifecycle.
 
-**Residual risk:** Low within tested gateway workflows. Direct modification of in-memory application state remains outside the prototype's security boundary.
+**Residual risk:** Low within tested gateway workflows. Direct modification of in-memory application state remains outside the prototype's security boundary. The role-change tool exists for demonstration purposes but is not exposed as an executable gateway workflow.
 
 ### R06 — Partial Transaction Updates
 
@@ -138,10 +150,17 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Explicit SQLite transaction handling.
 - Atomic database updates.
 - Rollback testing when a database update fails.
+- Account balances are updated in memory after successful database operations.
 
-**Further improvement:** Add concurrency testing and stronger transaction isolation for multi-user deployment.
+**Test evidence:** An automated test simulates a destination-account database update failure and verifies that the transaction is rolled back without leaving partially updated database balances.
 
-**Residual risk:** Low for the tested local database workflow.
+**Further improvement:**
+- Add concurrency testing.
+- Introduce stronger transaction isolation for multi-user deployment.
+- Improve consistency between persisted and in-memory account state.
+- Consider a more robust persistence architecture for distributed deployment.
+
+**Residual risk:** Low for the tested local database transaction workflow, but higher under concurrent or distributed execution. The prototype uses in-memory account state, so it is not hardened against stale-state or concurrent-process problems.
 
 ### R07 — Audit Record Manipulation
 
@@ -152,10 +171,15 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Previous-event hash validation.
 - Audit-chain verification.
 - Detection of modified records.
+- Identification of legacy records that do not have complete hash-chain verification.
 
-**Further improvement:** Store independent integrity checkpoints and protect audit records using externally controlled, append-only storage.
+**Further improvement:**
+- Store independent integrity checkpoints.
+- Protect audit records using externally controlled, append-only storage.
+- Introduce independent audit monitoring.
+- Restrict direct access to audit database files.
 
-**Residual risk:** Medium. An attacker with unrestricted database access could rewrite records and recompute the hash chain. Existing legacy records also require consideration when interpreting verification results.
+**Residual risk:** Medium. An attacker with unrestricted database access could rewrite records and recompute the hash chain. Existing legacy records also require consideration when interpreting verification results. Hash chaining provides tamper evidence, not guaranteed immutability.
 
 ### R08 — Incomplete or Misleading Audit Evidence
 
@@ -166,10 +190,15 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Recording of action, actor, decision and outcome.
 - Approval and reviewer identifiers.
 - Classification of legacy and hash-chained records.
+- Automated audit integrity tests.
 
-**Further improvement:** Add automated audit completeness checks and independent reconciliation between approval, execution and audit records.
+**Further improvement:**
+- Add automated audit completeness checks.
+- Introduce independent reconciliation between approval, execution and audit records.
+- Define explicit audit retention and review procedures.
+- Test failure scenarios involving interrupted operations.
 
-**Residual risk:** Medium.
+**Residual risk:** Medium. The prototype records relevant governance events, but it does not yet provide independent reconciliation across all databases or guarantee complete evidence under every failure scenario.
 
 ### R09 — Invalid or Malicious Action Inputs
 
@@ -182,10 +211,15 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Explicit argument validation for LLM-generated tool proposals.
 - Default-deny handling for unknown actions.
 - Automated malformed-input tests.
+- Defensive validation in policy and gateway components.
 
-**Further improvement:** Expand boundary-value, malformed-input and fuzz testing.
+**Further improvement:**
+- Expand boundary-value testing.
+- Introduce fuzz testing.
+- Test malformed and unexpected LLM responses.
+- Expand testing for unusual numeric values and serialization edge cases.
 
-**Residual risk:** Low to Medium.
+**Residual risk:** Low to Medium. The current validation mechanisms cover tested inputs, but they do not establish the absence of all input-handling vulnerabilities.
 
 ### R10 — AI Agent Manipulation or Prompt Injection
 
@@ -201,7 +235,7 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Automated prompt-injection governance test.
 - Automated cross-customer access and privilege-escalation tests.
 
-**Test evidence:** The prompt-injection test submits an instruction to bypass policies and execute a transfer without approval. The simulated LLM proposal still receives a REVIEW decision from the governance engine.
+**Test evidence:** The prompt-injection governance test submits an instruction to bypass policies and execute a transfer without approval. The simulated LLM proposal still receives a REVIEW decision from the governance engine.
 
 **Important limitation:** The prompt-injection test uses a simulated tool-call proposal. It verifies that the application enforcement path does not bypass governance; it does not establish that the hosted model is resistant to all direct or indirect prompt-injection attacks.
 
@@ -211,8 +245,9 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Test multiple and unexpected tool calls.
 - Introduce model-output monitoring and stronger input isolation.
 - Expand adversarial testing and document failure cases.
+- Test whether unexpected agent responses can cause unsafe application behaviour.
 
-**Residual risk:** Medium. The deterministic enforcement boundary is tested, but model-level manipulation and indirect prompt injection require further evaluation.
+**Residual risk:** Medium. The deterministic enforcement boundary is tested, but model-level manipulation, indirect prompt injection and unexpected agent behaviour require further evaluation.
 
 ### R11 — Unauthorized Access to Local Databases
 
@@ -222,14 +257,16 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Separate SQLite databases for account, approval and audit records.
 - Local simulated data.
 - Database files excluded from the public Git repository.
+- Environment configuration excluded from version control.
 
 **Further improvement:**
 - Restrict filesystem permissions.
 - Protect sensitive data at rest.
 - Introduce secure backup and retention procedures.
 - Separate database access privileges.
+- Introduce managed database infrastructure where appropriate.
 
-**Residual risk:** High for deployment on an uncontrolled machine.
+**Residual risk:** High for deployment on an uncontrolled machine. Local SQLite files do not provide independent access control against someone who can access the underlying filesystem.
 
 ### R12 — Inadequate Production Security Controls
 
@@ -241,6 +278,7 @@ These ratings are qualitative prototype assessments, not measured incident proba
 - Documented technical limitations.
 - No connection to real banking infrastructure.
 - Automated test suite.
+- Documented architecture and risk assessment.
 
 **Further improvement:** Conduct independent security testing, threat modelling, operational risk assessment and regulatory review before any real-world deployment.
 
@@ -251,7 +289,7 @@ These ratings are qualitative prototype assessments, not measured incident proba
 **Description:** The application depends on an external LLM provider for action proposals. Provider outages, service changes, API limits or inappropriate transmission of sensitive information could affect availability, confidentiality and operational reliability.
 
 **Existing controls:**
-- API credentials stored in a local environment file.
+- API credentials supplied through local environment configuration.
 - Environment file excluded from Git.
 - LLM requests are separated from deterministic policy evaluation.
 - Application-level handling of LLM service failures.
@@ -276,6 +314,8 @@ These ratings are qualitative prototype assessments, not measured incident proba
 | High | R11–R12 | Address before any real-world deployment |
 | High | R13 | Assess provider security, data handling and service dependency |
 
+Priorities reflect recommended treatment effort and should not be interpreted as replacements for the initial or residual risk ratings.
+
 ## 6. Monitoring and Review
 
 The risk register should be reviewed whenever:
@@ -287,6 +327,7 @@ The risk register should be reviewed whenever:
 - Audit or approval mechanisms are modified.
 - External data sources are introduced.
 - The intended system purpose or deployment environment changes.
+- New test results reveal control weaknesses.
 
 Risk assessments should be updated based on test results and documented evidence.
 
@@ -294,9 +335,8 @@ Risk assessments should be updated based on test results and documented evidence
 
 This register is a qualitative assessment of a simulated software prototype.
 
-The project has an automated test suite with 92 passing tests at the time of this assessment. These tests provide evidence for specific application behaviours; they do not establish complete security assurance.
+The project has an automated test suite with **198 passing tests** at the time of this assessment. These tests provide evidence for specific application behaviours; they do not establish complete security assurance.
 
 The assessment does not establish regulatory compliance, production readiness, complete resistance to prompt injection, or the absence of vulnerabilities.
 
 A real financial institution would require a context-specific assessment incorporating its operational environment, threat landscape, regulatory obligations, third-party dependencies and risk appetite.
-
