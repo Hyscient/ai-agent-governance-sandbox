@@ -1,0 +1,204 @@
+
+from decimal import Decimal
+import pytest
+
+from src import tools, approvals
+from src.approvals import get_approval
+from src.gateway import execute_action, review_and_execute
+
+
+@pytest.fixture(autouse=True)
+def reset_accounts(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "DB_PATH", tmp_path / "accounts.db")
+    monkeypatch.setattr(approvals, "DB_PATH", tmp_path / "approvals.db")
+
+    tools.init_db()
+    tools.ACCOUNTS = tools.load_accounts()
+
+
+def test_gateway_allows_balance_read():
+    result = execute_action("read_balance", "USER-001", "ACC-1001")
+    assert result["decision"] == "ALLOW"
+    assert result["success"]
+
+
+def test_gateway_blocks_unauthorized_access():
+    result = execute_action("read_balance", "USER-002", "ACC-1001")
+    assert result["decision"] == "DENY"
+
+
+def test_gateway_allows_small_refund():
+    execute_action("issue_refund", "USER-001", "ACC-1001", Decimal("50"))
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2550.00")
+
+
+def test_gateway_stops_transfer_pending_review():
+    result = execute_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-1002"
+    )
+    assert result["decision"] == "REVIEW"
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2500.00")
+
+
+def test_approved_transfer_executes():
+    request = execute_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-1002"
+    )
+
+    result = review_and_execute(request["approval_id"], "USER-004", True)
+
+    assert result["decision"] == "APPROVED"
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2300.00")
+    assert tools.ACCOUNTS["ACC-1002"].balance == Decimal("1400.00")
+
+
+def test_rejected_transfer_does_not_execute():
+    request = execute_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-1002"
+    )
+
+    result = review_and_execute(request["approval_id"], "USER-004", False)
+
+    assert result["decision"] == "REJECTED"
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2500.00")
+
+
+def test_non_admin_cannot_execute_approval():
+    request = execute_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-1002"
+    )
+
+    result = review_and_execute(request["approval_id"], "USER-003", True)
+
+    assert result["decision"] == "DENY"
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2500.00")
+
+
+def test_gateway_blocks_unknown_destination():
+    result = execute_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-9999"
+    )
+    assert result["decision"] == "DENY"
+
+
+def test_gateway_blocks_frozen_destination():
+    result = execute_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-1003"
+    )
+    assert result["decision"] == "DENY"
+
+
+def test_gateway_blocks_same_account_transfer():
+    result = execute_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-1001"
+    )
+    assert result["decision"] == "DENY"
+
+
+def test_approved_transfer_can_fail_execution(monkeypatch):
+    from src import gateway
+
+    request = execute_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-1002"
+    )
+
+    approval_id = request["approval_id"]
+
+    def failed_transfer(*args, **kwargs):
+        return tools.ToolResult(
+            success=False,
+            message="Simulated banking execution failure."
+        )
+
+    monkeypatch.setattr(gateway.tools, "transfer_funds", failed_transfer)
+
+    result = review_and_execute(approval_id, "USER-004", True)
+    approval = get_approval(approval_id)
+
+    assert result["decision"] == "APPROVED"
+    assert result["execution_status"] == "FAILED"
+    assert approval["status"] == "APPROVED"
+    assert approval["execution_status"] == "FAILED"
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2500.00")
+
+
+def test_approval_blocked_if_balance_changes():
+    request = execute_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-1002"
+    )
+
+    approval_id = request["approval_id"]
+    tools.ACCOUNTS["ACC-1001"].balance = Decimal("100.00")
+
+    result = review_and_execute(approval_id, "USER-004", True)
+    approval = get_approval(approval_id)
+
+    assert result["decision"] == "DENY"
+    assert approval["status"] == "BLOCKED"
+    assert approval["execution_status"] == "NOT_EXECUTED"
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("100.00")
+    assert tools.ACCOUNTS["ACC-1002"].balance == Decimal("1200.00")
+
+
+def test_admin_cannot_approve_own_transfer():
+    request = execute_action(
+        "transfer_funds", "USER-004", "ACC-1001",
+        Decimal("200"), "ACC-1002"
+    )
+
+    result = review_and_execute(request["approval_id"], "USER-004", True)
+
+    assert result["decision"] == "DENY"
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2500.00")
+    assert tools.ACCOUNTS["ACC-1002"].balance == Decimal("1200.00")
+
+
+def test_gateway_blocks_all_role_changes():
+    original_role = tools.USERS["USER-001"]
+
+    customer_result = execute_action(
+        "update_user_role", "USER-001"
+    )
+
+    admin_result = execute_action(
+        "update_user_role", "USER-004"
+    )
+
+    assert customer_result["decision"] == "DENY"
+    assert admin_result["decision"] == "DENY"
+    assert tools.USERS["USER-001"] == original_role
+
+
+def test_approved_transfer_cannot_be_executed_twice():
+    request = execute_action(
+        "transfer_funds",
+        "USER-001",
+        "ACC-1001",
+        Decimal("200"),
+        "ACC-1002"
+    )
+
+    approval_id = request["approval_id"]
+
+    first_result = review_and_execute(
+        approval_id, "USER-004", True
+    )
+
+    second_result = review_and_execute(
+        approval_id, "USER-004", True
+    )
+
+    assert first_result["decision"] == "APPROVED"
+    assert second_result["decision"] == "DENY"
+
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2300.00")
+    assert tools.ACCOUNTS["ACC-1002"].balance == Decimal("1400.00")
