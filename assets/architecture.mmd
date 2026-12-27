@@ -1,0 +1,25 @@
+flowchart TD
+    A["User Request"] --> B["LLM Agent"]
+    B --> C["Proposed Tool Call"]
+    C --> D["LLM Executor Validation"]
+    D --> E["Deterministic Policy Engine"]
+
+    E --> F{"Governance Decision"}
+
+    F -->|ALLOW| G["Execution Gateway"]
+    F -->|REVIEW| H["Human Approval"]
+    F -->|DENY| I["Action Rejected"]
+
+    H -->|Approved| J["Policy Revalidation"]
+    H -->|Rejected| I
+    J --> G
+
+    G --> K["Simulated Banking Tools"]
+    K --> L[("SQLite Account Database")]
+
+    G --> M["Audit Logging"]
+    I --> M
+    H --> M
+    J --> M
+
+    M --> N[("SQLite Audit Database")]

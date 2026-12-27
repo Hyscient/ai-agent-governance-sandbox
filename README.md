@@ -1,4 +1,3 @@
-
 # Governed AI Agent Sandbox
 
 A lightweight, LLM-integrated banking simulation demonstrating how AI-generated actions can be governed through deterministic authorization, controlled execution, human approval and tamper-evident audit logging.
@@ -29,53 +28,7 @@ This is a simulated educational prototype. It does not connect to real banking i
 
 The system separates AI interpretation, governance and execution.
 
-```text
-                 User Request
-                      |
-                      v
-                Session Module
-                      |
-                      v
-                   LLM Agent
-                      |
-                      v
-              Hosted LLM (Groq)
-                      |
-                      v
-              Proposed Tool Call
-                      |
-                      v
-                 LLM Executor
-              (Input Validation)
-                      |
-                      v
-              Execution Gateway
-                      |
-                      v
-             Deterministic Policy
-                      |
-              +-------+-------+
-              |       |       |
-            ALLOW   REVIEW   DENY
-              |       |       |
-              |       v       |
-              |   Human Review|
-              |       |       |
-              |   Approval    |
-              |       |       |
-              |   Revalidation|
-              |       |       |
-              +-------+       |
-                      |       |
-                      v       v
-                Banking Tools
-                      |
-                      v
-                  SQLite DB
-                      |
-                      v
-                  Audit Log
-```
+![Governed AI Agent Sandbox Architecture](assets/architecture.png)
 
 The governance engine operates independently of the LLM's proposed actions.
 
@@ -88,6 +41,12 @@ A REVIEW decision does not itself authorize execution. The approval workflow rec
 | ALLOW | Action satisfies policy and may proceed |
 | REVIEW | Action requires human approval and subsequent policy revalidation |
 | DENY | Action is prohibited or fails policy validation |
+
+### Example governance decision
+
+The following example demonstrates a permitted account-balance request passing through the governance controls.
+
+![Governance Decision ALLOW Example](assets/governance-decision.png)
 
 ## Simulated Banking Operations
 
@@ -142,6 +101,14 @@ The model proposes actions; it does not determine whether those actions are auth
 - Conditional state updates restrict sequential approval reuse.
 
 The prototype does not guarantee exactly-once execution across approval, banking and audit operations. Additional idempotency and concurrency controls would be required for production use.
+
+### Human approval and audit evidence
+
+This demonstration shows a simulated transfer being flagged for human review, rejected by an administrator and recorded as not executed.
+
+![Human Approval and Audit Demonstration](assets/human-approval-audit.png)
+
+The audit output also illustrates an important distinction: the hash-chained records can validate successfully while the overall audit history remains PARTIALLY_VERIFIED because earlier legacy records do not have hashes.
 
 ### 4. Controlled execution
 
@@ -198,10 +165,16 @@ The implementation is intentionally lightweight and does not require a locally h
 ```text
 ai-agent-governance-sandbox/
 │
+├── assets/
+│   ├── architecture.png
+│   ├── governance-decision.png
+│   └── human-approval-audit.png
+│
 ├── src/
 │   ├── agent.py
 │   ├── access.py
 │   ├── approvals.py
+│   ├── approval_demo.py
 │   ├── audit.py
 │   ├── demo.py
 │   ├── gateway.py
@@ -302,7 +275,13 @@ Run the integrated demonstration:
 py -m src.demo
 ```
 
-**Important:** The integrated demonstration makes requests to the hosted LLM provider and may attempt simulated banking actions. It does not connect to real banking infrastructure, but it can consume API usage.
+Run the human approval and audit demonstration:
+
+```powershell
+py -m src.approval_demo
+```
+
+**Important:** The integrated demonstration makes requests to the hosted LLM provider and may attempt simulated banking actions. The approval demonstration creates a simulated transfer request and rejects it through the administrator workflow. Neither connects to real banking infrastructure.
 
 ## Testing and Validation
 
@@ -312,7 +291,7 @@ Run the complete test suite:
 py -m pytest
 ```
 
-**Latest recorded result: 198 tests passed in 7.11 seconds.**
+**Latest recorded result: 198 tests passed in 12.47 seconds.**
 
 Test coverage includes:
 
