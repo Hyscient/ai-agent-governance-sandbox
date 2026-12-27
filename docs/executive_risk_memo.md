@@ -6,104 +6,125 @@
 
 **Assessment type:** Prototype-level technical governance review
 
-**System status:** Working prototype
+**System status:** Working LLM-integrated prototype
 
 ## 1. Executive Summary
 
-The Governed AI Agent Sandbox is a simulated banking environment developed to demonstrate how AI-agent actions can be controlled through deterministic authorization, human approval and auditable execution.
+The Governed AI Agent Sandbox is a simulated banking environment designed to demonstrate how AI-generated actions can be governed through deterministic authorization, human approval and auditable execution.
 
-The prototype addresses a key governance concern: AI systems should not independently execute sensitive operations without appropriate authorization and oversight.
+The prototype integrates a hosted large language model (LLM) to interpret user requests and propose supported banking tool calls. The LLM does not independently authorize or execute these operations. Proposed actions pass through an application-controlled validation and governance workflow before execution.
 
-A centralized execution gateway coordinates policy evaluation, approval workflows and banking operations. Sensitive transactions require administrator approval, while prohibited or unauthorized actions are denied.
+The governance architecture separates three responsibilities:
 
-The current implementation has passed **59 automated tests**, covering core banking operations, authorization controls, approval workflows, transaction integrity and audit verification.
+- **AI interpretation:** The LLM interprets requests and proposes tool calls.
+- **Governance and authorization:** Deterministic application policies evaluate proposed actions and return ALLOW, REVIEW or DENY.
+- **Execution and accountability:** The gateway controls execution, approval workflows and audit recording.
 
-The prototype demonstrates promising application-level governance controls but is not suitable for production banking deployment.
+Sensitive actions require administrator approval, while prohibited or unauthorized actions are denied.
+
+The current implementation has passed **92 automated tests**, covering core banking operations, authorization controls, approval workflows, LLM proposal handling, transaction integrity and audit verification.
+
+The prototype demonstrates practical application-level governance controls. However, it remains a research and demonstration system and is not suitable for production banking deployment.
 
 ## 2. Key Risks Identified
 
 | Risk | Potential consequence | Current treatment |
 |---|---|---|
-| Unauthorized account access | Exposure of account information | Ownership validation and access restrictions |
+| Unauthorized account access | Exposure of account information | Account ownership validation and application-level access restrictions |
 | Unauthorized transactions | Improper movement or creation of funds | Deterministic policy enforcement and human approval |
-| Approval bypass | Sensitive actions executed without review | Central execution gateway and tool-access restrictions |
-| Duplicate execution | Repeated financial operations | Single-use approval workflow |
+| Approval bypass | Sensitive actions executed without review | Central execution gateway and controlled tool-access workflow |
+| Approval replay | Repeated execution of an approved action | Single-use approval workflow |
 | Transaction inconsistency | Incorrect account balances | Atomic SQLite transactions and rollback |
 | Audit manipulation | Loss of reliable accountability evidence | SHA-256 hash-chain verification |
-| AI-agent manipulation | Unauthorized actions proposed through adversarial instructions | Agent-specific adversarial testing remains outstanding |
+| AI-agent manipulation | Adversarial instructions influencing proposed actions | Governance enforcement and initial prompt-injection scenario testing |
+| Invalid LLM proposals | Unexpected or malformed tool execution | Proposal validation and argument checking |
+| External provider dependency | Service disruption or data exposure | Hosted LLM integration with API credentials stored outside the repository |
+
+The risk register provides further detail on these risks, existing safeguards and residual limitations.
 
 ## 3. Implemented Safeguards
 
 The prototype currently demonstrates:
 
-- Deterministic ALLOW, REVIEW and DENY decisions.
+- LLM-generated tool-call proposals through a hosted model.
+- Separation of LLM decision support from authorization and execution.
+- Deterministic ALLOW, REVIEW and DENY policy decisions.
 - Account ownership and transaction validation.
 - Administrator-only approval.
 - Separation between transaction requester and reviewer.
 - Prevention of approval reuse.
 - Centralized application-level execution control.
-- Atomic database updates for fund transfers.
+- Atomic database updates and rollback.
 - Persistent approval and audit records.
 - Hash-chain verification for audit tamper detection.
+- Automated tests for authorization, malformed proposals, privilege escalation and selected prompt-injection scenarios.
 
-These safeguards are supported by automated functional and security tests.
+The governance engine remains responsible for authorization regardless of the action proposed by the LLM.
+
+The current test suite contains 92 passing tests. These provide evidence of tested application behaviour, not proof of complete security or regulatory compliance.
 
 ## 4. Outstanding Governance Gaps
 
 The following limitations require attention before any real-world deployment:
 
-1. No autonomous LLM-based agent has been integrated.
-2. Prompt-injection and adversarial agent behaviour have not yet been evaluated.
-3. Authorization relies on application-level controls rather than a production-grade security boundary.
-4. Audit integrity is not independently anchored outside the local database.
-5. Enterprise identity management and production access controls are absent.
-6. Independent security assessment has not been conducted.
+1. **Limited adversarial evaluation:** Prompt-injection testing covers selected application-level scenarios but does not establish comprehensive resistance to direct or indirect prompt injection against the live model.
+2. **Application-level authorization:** The prototype does not have a production-grade identity provider, independently enforced execution boundary or enterprise permission-management system.
+3. **Audit assurance:** Hash-chain verification provides tamper evidence, but audit records are not independently anchored outside the local database.
+4. **External LLM dependency:** The system depends on a hosted model provider. Provider availability, data handling, retention and exit arrangements require further assessment.
+5. **Limited operational resilience:** The prototype has not undergone production-scale concurrency, availability or recovery testing.
+6. **No independent security assessment:** No formal penetration test or independent assurance review has been conducted.
 
-The current hash-chain implementation provides tamper evidence but cannot prevent an attacker with unrestricted database access from rewriting and recomputing the chain.
+The hash-chain implementation cannot prevent an attacker with unrestricted database access from rewriting records and recomputing the chain. Its integrity value is therefore limited without independently protected checkpoints.
 
 ## 5. Regulatory and Framework Considerations
 
 The project uses selected concepts from:
 
 - EU Artificial Intelligence Act.
+- General Data Protection Regulation (GDPR).
 - NIST AI Risk Management Framework.
 - ISO/IEC 42001.
 - OWASP Top 10 for Large Language Model Applications.
 - MITRE ATLAS.
 
-The regulatory mapping is intended to guide technical control design and evidence collection.
+The regulatory and framework mapping is intended to guide technical control design, risk identification and evidence collection.
 
-No conclusion has been made that the simulated banking assistant is automatically a high-risk AI system under the EU AI Act. Legal classification depends on intended purpose and applicable provisions.
+No conclusion has been made that the simulated banking assistant is automatically a high-risk AI system under the EU AI Act. Classification depends on intended purpose, system characteristics and the applicable legal provisions.
 
-The prototype does not establish regulatory compliance or ISO/IEC 42001 certification.
+The project does not establish regulatory compliance, conformity assessment or ISO/IEC 42001 certification.
+
+The use of a hosted LLM also introduces data-protection and third-party risk considerations that would require assessment before real personal or confidential financial information could be processed.
 
 ## 6. Recommendations
 
-The following actions are recommended before expanding the system's capabilities:
-
 | Priority | Recommendation | Expected benefit |
 |---|---|---|
-| High | Integrate an AI agent behind the existing governance gateway | Demonstrate governed agent tool use |
-| High | Conduct prompt-injection and privilege-escalation testing | Evaluate resistance to adversarial behaviour |
-| High | Strengthen authorization and identity controls | Improve security boundaries |
-| Medium | Introduce independent audit integrity checkpoints | Strengthen audit assurance |
-| Medium | Expand governance evaluation and reporting | Improve evidence quality |
-| Medium | Develop a human-review demonstration interface | Improve operational transparency |
+| High | Expand direct and indirect prompt-injection testing | Improve understanding of adversarial exposure |
+| High | Strengthen identity and execution-boundary controls | Reduce authorization bypass risk |
+| High | Assess hosted LLM provider data handling and dependency risks | Improve privacy and third-party risk management |
+| Medium | Introduce independently protected audit checkpoints | Strengthen audit integrity assurance |
+| Medium | Expand structured security and governance evaluation | Improve evidence quality |
+| Medium | Test multiple and unexpected tool-call proposals | Improve agent execution reliability |
+| Medium | Develop a lightweight human-review demonstration interface | Improve operational transparency |
+
+Recommendations should be prioritized according to risk, intended deployment context and available resources.
 
 ## 7. Committee Decision
 
 **Proposed decision: Approve continued development as a controlled research and demonstration prototype.**
 
-The current implementation provides sufficient evidence to justify further development and testing within a simulated environment.
+The current implementation provides evidence of a working LLM-integrated governance architecture and justifies further development and testing within a simulated environment.
 
 Approval for production use, connection to real financial infrastructure or processing of real customer data is not recommended.
 
-Any future deployment proposal should be subject to additional security, operational, privacy and regulatory assessment.
+Any future deployment proposal should be subject to additional security, operational, privacy, third-party and regulatory assessment.
 
 ## 8. Overall Assessment
 
-The project demonstrates how governance requirements can be translated into practical application-level controls and measurable testing evidence.
+The project demonstrates how selected AI governance and security principles can be translated into practical application-level controls and measurable testing evidence.
 
-Its strongest current capabilities are deterministic authorization, human approval, transaction integrity and tamper-evident audit logging.
+Its strongest capabilities are the separation of AI-generated proposals from deterministic authorization, centralized execution control, human approval, transaction integrity and tamper-evident audit logging.
 
-Further development should prioritize adversarial AI-agent testing, stronger security boundaries and independent assurance evidence.
+The principal residual risks concern adversarial model behaviour, production-grade identity and execution security, external provider dependency and independent audit assurance.
+
+**Overall conclusion:** The prototype provides a credible technical demonstration of governed AI-agent execution, with clearly documented limitations and a defined path for further assurance work.

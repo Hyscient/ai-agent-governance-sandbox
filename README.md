@@ -1,42 +1,90 @@
 # Governed AI Agent Sandbox
 
+A lightweight, LLM-integrated banking simulation demonstrating how AI-generated actions can be governed through deterministic authorization, controlled execution, human approval and tamper-evident audit logging.
+
+The project explores a practical question in technical AI governance:
+
+**How can an application safely control what an AI agent is allowed to do, rather than relying on the AI model to decide what is safe?**
+
 ## Project Overview
 
-A lightweight, simulated banking environment demonstrating how AI agent actions can be governed through deterministic policy enforcement, controlled execution, human approval workflows, and tamper-evident audit logging.
+The sandbox integrates a hosted large language model (LLM) to interpret user requests and propose banking tool calls.
 
-The project explores how financial institutions can establish technical safeguards around AI-driven operations, restrict unauthorized actions, enforce human oversight, and maintain accountable records of system decisions.
+The LLM does not independently authorize or execute banking operations. Every proposed action passes through application-level validation, deterministic policy evaluation and a centralized execution gateway.
 
-The governance engine operates independently of the agent's proposed actions. An action must pass policy evaluation before it can be executed through the application gateway.
+The prototype demonstrates:
 
-## Objectives
+- Governed LLM tool calling.
+- Deterministic ALLOW, REVIEW and DENY decisions.
+- Centralized authorization and execution.
+- Human approval for sensitive operations.
+- Transaction validation and database rollback.
+- Persistent audit logging and hash-chain verification.
+- Automated functional and security testing.
 
-- Simulate banking operations through controlled application tools.
-- Implement a deterministic policy engine for authorization decisions.
-- Enforce centralized access control through an execution gateway.
-- Require human approval for sensitive financial operations.
-- Prevent unauthorized, prohibited, and repeated actions.
-- Persist simulated account balances and approval records using SQLite.
-- Maintain an auditable record of gateway decisions and executions.
-- Detect modifications to hash-chained audit records.
-- Validate governance controls through automated security and functional tests.
+This is a simulated educational prototype. It does not connect to real banking infrastructure or process real customer financial data.
 
-## System Architecture
+## Architecture
 
-The application follows this governance workflow:
+The system separates AI interpretation, governance and execution.
 
-**Action Request → Policy Evaluation → Execution Gateway → Human Approval (if required) → Tool Execution → Audit Logging**
+```text
+              User Request
+                   |
+                   v
+             Session Module
+                   |
+                   v
+                LLM Agent
+                   |
+                   v
+           Hosted LLM (Groq)
+                   |
+                   v
+          Proposed Tool Call
+                   |
+                   v
+             LLM Executor
+          (Input Validation)
+                   |
+                   v
+          Execution Gateway
+                   |
+                   v
+          Deterministic Policy
+                   |
+          +--------+--------+
+          |        |        |
+        ALLOW    REVIEW    DENY
+          |        |        |
+          |     Human       |
+          |    Approval     |
+          |        |        |
+          +--------+        |
+                   |        |
+                   v        v
+             Banking Tools
+                   |
+                   v
+              SQLite DB
+                   |
+                   v
+              Audit Log
+```
 
-The policy engine returns one of three decisions:
+The governance engine operates independently of the LLM's proposed actions.
 
-- **ALLOW:** The action satisfies the applicable policy and may proceed.
-- **REVIEW:** The action requires human approval before execution.
-- **DENY:** The action is prohibited or fails policy validation.
+### Governance decisions
 
-The execution gateway coordinates policy evaluation, approval handling, tool execution, and audit logging.
+| Decision | Behaviour |
+|---|---|
+| ALLOW | Action satisfies policy and may proceed |
+| REVIEW | Action requires human approval |
+| DENY | Action is prohibited or fails policy validation |
 
 ## Simulated Banking Operations
 
-The prototype includes four banking-related operations:
+The prototype supports four banking-related operations.
 
 | Operation | Governance behaviour |
 |---|---|
@@ -45,41 +93,70 @@ The prototype includes four banking-related operations:
 | Transfer funds | Requires human approval |
 | Change user role | Prohibited through the governance gateway |
 
-Additional controls include account ownership checks, frozen-account restrictions, transaction amount validation, sufficient-funds checks, and currency consistency.
+Additional controls include:
+
+- Account ownership validation.
+- Frozen-account restrictions.
+- Transaction amount validation.
+- Sufficient-funds checks.
+- Currency consistency.
+- Application-level user roles.
+
+All banking operations use synthetic accounts and simulated balances.
 
 ## Governance and Security Controls
 
-### 1. Deterministic Policy Enforcement
+### 1. LLM proposal handling
+
+- Hosted LLM integration through GroqCloud.
+- Tool-call proposals for supported banking operations.
+- Separation between model-generated proposals and application authorization.
+- Structured argument validation before execution.
+- Handling of malformed proposals and LLM service errors.
+
+**Configured model:** `openai/gpt-oss-120b`
+
+The model proposes actions; it does not determine whether those actions are authorized.
+
+### 2. Deterministic policy enforcement
+
 - Centralized authorization decisions.
-- Explicit ALLOW, REVIEW, and DENY outcomes.
+- Explicit ALLOW, REVIEW and DENY outcomes.
 - Default-deny handling for unknown actions and users.
 - Separation of authorization logic from banking operations.
 
-### 2. Human Oversight
+### 3. Human oversight
+
 - Administrator-only approval authority.
 - Requesters cannot approve their own actions.
-- Approval requests have controlled states.
+- Controlled approval states.
 - Approved actions are revalidated before execution.
 - Approval requests cannot be reused.
 
-### 3. Controlled Execution
-- Banking tools require the gateway's internal authorization token.
+### 4. Controlled execution
+
+- Centralized execution gateway.
+- Banking tools require the application's internal authorization token.
 - Direct tool calls without authorization are rejected.
 - Fabricated token objects are rejected.
-- Sensitive operations cannot bypass the gateway through its supported application interface.
+- Supported application workflows cannot bypass gateway policy evaluation.
 
-### 4. Transaction Integrity
+These are application-level controls, not a production-grade security boundary.
+
+### 5. Transaction integrity
+
 - SQLite persistence for simulated banking accounts.
 - Atomic database updates for fund transfers.
 - Failed transfer updates trigger transaction rollback.
 - Account balances are checked again before approved transfers execute.
 
-### 5. Auditability
-- SQLite-based audit logging.
-- Recorded decisions, outcomes, transaction details, and approval information.
+### 6. Auditability
+
+- Persistent SQLite audit logging.
+- Recorded decisions, outcomes, transaction details and approval information.
 - SHA-256 hash chaining for tamper detection.
 - Audit-chain verification.
-- Separate classification of legacy and hash-chained records.
+- Classification of legacy and hash-chained records.
 
 Audit integrity statuses:
 
@@ -92,29 +169,199 @@ The hash chain provides tamper evidence, not absolute protection against an atta
 
 ## Technology Stack
 
-- **Python:** Application logic and governance controls.
-- **Pydantic:** Data validation and structured models.
-- **SQLite:** Banking, approval, and audit persistence.
-- **Pytest:** Functional, security, and regression testing.
-- **Git:** Version control.
+| Technology | Purpose |
+|---|---|
+| Python | Application logic and governance controls |
+| GroqCloud | Hosted LLM inference |
+| Pydantic | Structured data and input validation |
+| SQLite | Banking, approval and audit persistence |
+| Pytest | Functional, security and regression testing |
+| python-dotenv | Local environment configuration |
+| Git | Version control |
+
+The implementation is intentionally lightweight and does not require a locally hosted LLM, Docker or Kubernetes.
+
+## Project Structure
+
+```text
+ai-agent-governance-sandbox/
+│
+├── src/
+│   ├── agent.py
+│   ├── access.py
+│   ├── approvals.py
+│   ├── audit.py
+│   ├── demo.py
+│   ├── gateway.py
+│   ├── llm_agent.py
+│   ├── llm_client.py
+│   ├── llm_executor.py
+│   ├── llm_handler.py
+│   ├── policies.py
+│   ├── session.py
+│   └── tools.py
+│
+├── tests/
+│   ├── test_agent.py
+│   ├── test_approvals.py
+│   ├── test_audit.py
+│   ├── test_gateway.py
+│   ├── test_gateway_audit.py
+│   ├── test_llm_agent.py
+│   ├── test_llm_executor.py
+│   ├── test_llm_handler.py
+│   ├── test_policies.py
+│   ├── test_session.py
+│   ├── test_tool_access.py
+│   └── test_tools.py
+│
+├── docs/
+│   ├── ai_system_description.md
+│   ├── architecture.md
+│   ├── control_traceability_matrix.md
+│   ├── executive_risk_memo.md
+│   └── risk_register.md
+│
+├── data/
+├── requirements.txt
+├── .gitignore
+└── README.md
+```
+
+## Installation and Setup
+
+### Requirements
+
+- Python 3.14 or compatible Python environment.
+- Git.
+- A GroqCloud API key for hosted LLM functionality.
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/Hyscient/ai-agent-governance-sandbox.git
+cd ai-agent-governance-sandbox
+```
+
+### 2. Create and activate a virtual environment
+
+Windows PowerShell:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+### 3. Install dependencies
+
+```powershell
+py -m pip install -r requirements.txt
+```
+
+### 4. Configure the LLM provider
+
+Create a local `.env` file in the project root:
+
+```env
+GROQ_API_KEY=your_api_key_here
+```
+
+Keep API credentials out of source control. The `.env` file is excluded through `.gitignore`.
+
+### 5. Run the application
+
+The project includes separate modules for checking the LLM connection, testing tool-call proposals and running the integrated demonstration.
+
+```powershell
+py -m src.llm_client
+```
+
+```powershell
+py -m src.llm_agent
+```
+
+```powershell
+py -m src.demo
+```
 
 ## Testing and Validation
 
-The project includes automated tests covering:
+Run the complete test suite:
+
+```powershell
+py -m pytest
+```
+
+**Latest recorded result: 92 tests passed in 5.71 seconds.**
+
+Test coverage includes:
 
 - Banking operations and account validation.
-- Policy decisions and access restrictions.
+- Deterministic policy decisions.
 - Unauthorized direct tool execution.
 - Human approval and reviewer authorization.
 - Approval replay prevention.
 - Transaction persistence and rollback.
 - Audit logging and hash-chain verification.
 - Detection of modified audit records.
-- Audit integrity classification.
+- LLM tool-call handling.
+- Malformed proposal validation.
+- Unauthorized account access and privilege escalation.
+- Selected prompt-injection scenarios.
 
-Latest full test-suite result: **59 tests passed.**
+Passing tests demonstrate the tested application behaviour. They do not establish comprehensive security or production readiness.
 
-Run the tests with:
+## Governance Documentation
 
-```bash
-py -
+The `docs/` directory contains supporting governance and assurance artefacts.
+
+| Document | Purpose |
+|---|---|
+| `ai_system_description.md` | Intended use, system components, data handling and limitations |
+| `architecture.md` | Technical architecture and component responsibilities |
+| `risk_register.md` | Identified risks, mitigations and residual exposure |
+| `control_traceability_matrix.md` | Mapping of selected framework references to implementation and test evidence |
+| `executive_risk_memo.md` | Management-level assessment and recommendations |
+
+Framework references include the EU AI Act, GDPR, NIST AI RMF, ISO/IEC 42001, OWASP LLM Top 10 and MITRE ATLAS.
+
+These mappings are design and assurance references, not declarations of legal compliance or certification.
+
+## Known Limitations
+
+The current prototype has several important limitations:
+
+- It uses synthetic banking data and is not connected to financial infrastructure.
+- User identity is supplied through an application-level session rather than enterprise authentication.
+- Authorization is enforced at application level, not through an independently secured production execution boundary.
+- The LLM relies on an external hosted provider.
+- Prompt-injection testing covers selected scenarios, not comprehensive direct and indirect attacks.
+- Audit records are stored locally and are not independently anchored.
+- Production-scale concurrency, resilience and recovery have not been evaluated.
+- No independent penetration test or formal security assessment has been conducted.
+
+The system should not be used to process real customer data or execute real financial transactions.
+
+## Future Improvements
+
+Potential extensions include:
+
+- Broader adversarial and indirect prompt-injection testing.
+- Explicit handling and rejection of multiple tool-call proposals.
+- Stronger identity and authorization infrastructure.
+- Independently protected audit checkpoints.
+- Structured model and governance evaluation metrics.
+- A lightweight human-review interface.
+- Expanded operational resilience testing.
+
+## Project Objective
+
+The objective is to demonstrate how technical AI governance principles can be translated into enforceable application controls, automated tests and reviewable assurance evidence.
+
+The project is particularly relevant to technical AI governance, AI risk management, responsible AI engineering and AI assurance in regulated environments.
+
+---
+
+**Author:** Hyscient Iyevhe
+
+**Repository:** https://github.com/Hyscient/ai-agent-governance-sandbox
