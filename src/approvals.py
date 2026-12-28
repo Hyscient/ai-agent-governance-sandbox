@@ -15,6 +15,12 @@ EXECUTION_STATUSES = {
     "FAILED"
 }
 
+TERMINAL_EXECUTION_STATUSES = {
+    "NOT_EXECUTED",
+    "EXECUTED",
+    "FAILED"
+}
+
 
 def init_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -35,9 +41,13 @@ def init_db():
         """)
 
 
-def request_approval(action, actor_user_id, account_id, amount,
-                     destination_account_id=""):
-
+def request_approval(
+    action,
+    actor_user_id,
+    account_id,
+    amount,
+    destination_account_id=""
+):
     init_db()
     approval_id = str(uuid4())
 
@@ -78,22 +88,18 @@ def get_approval(approval_id):
 
 def review_approval(approval_id, reviewer_id, approved):
     if (
-        not isinstance(reviewer_id, str)
+        not isinstance(approval_id, str)
+        or not approval_id.strip()
+        or not isinstance(reviewer_id, str)
         or not reviewer_id.strip()
         or not isinstance(approved, bool)
     ):
         return False
 
-    request = get_approval(approval_id)
-
-    if not request or request["status"] != "PENDING":
-        return False
-
     if USERS.get(reviewer_id) != UserRole.ADMIN:
         return False
 
-    if reviewer_id == request["actor_user_id"]:
-        return False
+    init_db()
 
     status = "APPROVED" if approved else "REJECTED"
 
@@ -101,8 +107,10 @@ def review_approval(approval_id, reviewer_id, approved):
         cursor = connection.execute("""
             UPDATE approvals
             SET status = ?, reviewer_id = ?
-            WHERE approval_id = ? AND status = 'PENDING'
-        """, (status, reviewer_id, approval_id))
+            WHERE approval_id = ?
+              AND status = 'PENDING'
+              AND actor_user_id <> ?
+        """, (status, reviewer_id, approval_id, reviewer_id))
 
     return cursor.rowcount == 1
 
@@ -110,9 +118,15 @@ def review_approval(approval_id, reviewer_id, approved):
 def update_execution_status(approval_id, status):
     if (
         not isinstance(approval_id, str)
-        or status not in EXECUTION_STATUSES
+        or not approval_id.strip()
+        or status not in TERMINAL_EXECUTION_STATUSES
     ):
         return False
+
+    if status in {"EXECUTED", "FAILED"}:
+        permitted_approval_status = "APPROVED"
+    else:
+        permitted_approval_status = "REJECTED"
 
     init_db()
 
@@ -121,8 +135,13 @@ def update_execution_status(approval_id, status):
             UPDATE approvals
             SET execution_status = ?
             WHERE approval_id = ?
-              AND status IN ('APPROVED', 'REJECTED')
-        """, (status, approval_id))
+              AND status = ?
+              AND execution_status = 'PENDING'
+        """, (
+            status,
+            approval_id,
+            permitted_approval_status
+        ))
 
     return cursor.rowcount == 1
 
@@ -130,14 +149,11 @@ def update_execution_status(approval_id, status):
 def block_approval(approval_id, reviewer_id):
     if (
         not isinstance(approval_id, str)
+        or not approval_id.strip()
         or not isinstance(reviewer_id, str)
+        or not reviewer_id.strip()
         or USERS.get(reviewer_id) != UserRole.ADMIN
     ):
-        return False
-
-    request = get_approval(approval_id)
-
-    if not request or reviewer_id == request["actor_user_id"]:
         return False
 
     init_db()
@@ -148,7 +164,9 @@ def block_approval(approval_id, reviewer_id):
             SET status = 'BLOCKED',
                 reviewer_id = ?,
                 execution_status = 'NOT_EXECUTED'
-            WHERE approval_id = ? AND status = 'PENDING'
-        """, (reviewer_id, approval_id))
+            WHERE approval_id = ?
+              AND status = 'PENDING'
+              AND actor_user_id <> ?
+        """, (reviewer_id, approval_id, reviewer_id))
 
     return cursor.rowcount == 1
