@@ -1,5 +1,9 @@
 
+import hashlib
+import hmac
+import json
 import sqlite3
+from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 from pathlib import Path
 
@@ -22,6 +26,45 @@ TERMINAL_EXECUTION_STATUSES = {
 }
 
 
+def canonical_amount(value):
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError("Invalid approval amount.")
+
+    if not amount.is_finite():
+        raise ValueError("Approval amount must be finite.")
+
+    return format(amount.normalize(), "f")
+
+
+def calculate_parameter_hash(
+    action,
+    actor_user_id,
+    account_id,
+    destination_account_id,
+    amount
+):
+    parameters = {
+        "action": action,
+        "actor_user_id": actor_user_id,
+        "account_id": account_id,
+        "destination_account_id": destination_account_id,
+        "amount": canonical_amount(amount)
+    }
+
+    canonical_payload = json.dumps(
+        parameters,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True
+    )
+
+    return hashlib.sha256(
+        canonical_payload.encode("utf-8")
+    ).hexdigest()
+
+
 def init_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -36,9 +79,58 @@ def init_db():
                 amount TEXT NOT NULL,
                 status TEXT NOT NULL,
                 reviewer_id TEXT,
-                execution_status TEXT NOT NULL
+                execution_status TEXT NOT NULL,
+                parameter_hash TEXT,
+                request_id TEXT
             )
         """)
+
+        columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(approvals)"
+            ).fetchall()
+        }
+
+        new_columns = {
+            "parameter_hash": "TEXT",
+            "request_id": "TEXT"
+        }
+
+        for column, data_type in new_columns.items():
+            if column not in columns:
+                connection.execute(
+                    f"ALTER TABLE approvals ADD COLUMN {column} {data_type}"
+                )
+
+        # Backfill existing records during migration.
+        # These fingerprints establish a baseline from the existing
+        # database values; they cannot prove those values were never
+        # modified before this migration.
+        rows = connection.execute("""
+            SELECT approval_id, action, actor_user_id,
+                   account_id, destination_account_id, amount
+            FROM approvals
+            WHERE parameter_hash IS NULL
+        """).fetchall()
+
+        for row in rows:
+            approval_id, action, actor, account, destination, amount = row
+
+            fingerprint = calculate_parameter_hash(
+                action,
+                actor,
+                account,
+                destination,
+                amount
+            )
+
+            connection.execute("""
+                UPDATE approvals
+                SET parameter_hash = ?
+                WHERE approval_id = ?
+                  AND parameter_hash IS NULL
+            """, (fingerprint, approval_id))
 
 
 def request_approval(
@@ -46,24 +138,50 @@ def request_approval(
     actor_user_id,
     account_id,
     amount,
-    destination_account_id=""
+    destination_account_id="",
+    request_id=None
 ):
     init_db()
+
     approval_id = str(uuid4())
+    amount_string = str(amount)
+
+    parameter_hash = calculate_parameter_hash(
+        action,
+        actor_user_id,
+        account_id,
+        destination_account_id,
+        amount_string
+    )
 
     with sqlite3.connect(DB_PATH) as connection:
         connection.execute("""
-            INSERT INTO approvals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO approvals (
+                approval_id,
+                action,
+                actor_user_id,
+                account_id,
+                destination_account_id,
+                amount,
+                status,
+                reviewer_id,
+                execution_status,
+                parameter_hash,
+                request_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             approval_id,
             action,
             actor_user_id,
             account_id,
             destination_account_id,
-            str(amount),
+            amount_string,
             "PENDING",
             None,
-            "PENDING"
+            "PENDING",
+            parameter_hash,
+            request_id
         ))
 
     return approval_id
@@ -86,6 +204,29 @@ def get_approval(approval_id):
     return dict(row) if row else None
 
 
+def verify_approval_parameters(approval):
+    if not isinstance(approval, dict):
+        return False
+
+    stored_hash = approval.get("parameter_hash")
+
+    if not isinstance(stored_hash, str) or not stored_hash:
+        return False
+
+    try:
+        calculated_hash = calculate_parameter_hash(
+            approval["action"],
+            approval["actor_user_id"],
+            approval["account_id"],
+            approval["destination_account_id"],
+            approval["amount"]
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+    return hmac.compare_digest(stored_hash, calculated_hash)
+
+
 def review_approval(approval_id, reviewer_id, approved):
     if (
         not isinstance(approval_id, str)
@@ -104,6 +245,40 @@ def review_approval(approval_id, reviewer_id, approved):
     status = "APPROVED" if approved else "REJECTED"
 
     with sqlite3.connect(DB_PATH) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        row = connection.execute("""
+            SELECT *
+            FROM approvals
+            WHERE approval_id = ?
+              AND status = 'PENDING'
+              AND actor_user_id <> ?
+        """, (approval_id, reviewer_id)).fetchone()
+
+        if row is None:
+            return False
+
+        columns = [
+            description[0]
+            for description in connection.execute(
+                "SELECT * FROM approvals LIMIT 0"
+            ).description
+        ]
+
+        approval = dict(zip(columns, row))
+
+        if not verify_approval_parameters(approval):
+            connection.execute("""
+                UPDATE approvals
+                SET status = 'BLOCKED',
+                    reviewer_id = ?,
+                    execution_status = 'NOT_EXECUTED'
+                WHERE approval_id = ?
+                  AND status = 'PENDING'
+            """, (reviewer_id, approval_id))
+
+            return False
+
         cursor = connection.execute("""
             UPDATE approvals
             SET status = ?, reviewer_id = ?

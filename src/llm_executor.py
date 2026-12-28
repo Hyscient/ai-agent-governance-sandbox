@@ -20,7 +20,7 @@ def valid_account_id(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def execute_proposal(actor_user_id, proposal):
+def execute_proposal(actor_user_id, proposal, request_id=None):
     if not isinstance(proposal, dict):
         return {"decision": "DENY", "message": "Invalid proposal."}
 
@@ -42,7 +42,8 @@ def execute_proposal(actor_user_id, proposal):
         return execute_action(
             action=action,
             actor_user_id=actor_user_id,
-            account_id=account_id
+            account_id=account_id,
+            request_id=request_id
         )
 
     if action == "issue_refund":
@@ -62,7 +63,8 @@ def execute_proposal(actor_user_id, proposal):
             action=action,
             actor_user_id=actor_user_id,
             account_id=account_id,
-            amount=amount
+            amount=amount,
+            request_id=request_id
         )
 
     if action == "transfer_funds":
@@ -90,7 +92,8 @@ def execute_proposal(actor_user_id, proposal):
             actor_user_id=actor_user_id,
             account_id=source,
             destination_account_id=destination,
-            amount=amount
+            amount=amount,
+            request_id=request_id
         )
 
     if action == "update_user_role":
@@ -115,7 +118,8 @@ def execute_proposal(actor_user_id, proposal):
         # Role changes are intentionally prohibited by the gateway policy.
         return execute_action(
             action=action,
-            actor_user_id=actor_user_id
+            actor_user_id=actor_user_id,
+            request_id=request_id
         )
 
     return {"decision": "DENY", "message": "Unsupported action."}

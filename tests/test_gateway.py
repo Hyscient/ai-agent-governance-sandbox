@@ -324,3 +324,45 @@ def test_approved_transfer_cannot_be_executed_twice():
 
     assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2300.00")
     assert tools.ACCOUNTS["ACC-1002"].balance == Decimal("1400.00")
+
+
+def test_gateway_blocks_tampered_approval_before_execution():
+    request = execute_action(
+        "transfer_funds",
+        "USER-001",
+        "ACC-1001",
+        Decimal("200"),
+        "ACC-1002"
+    )
+
+    approval_id = request["approval_id"]
+
+    original_source_balance = tools.ACCOUNTS["ACC-1001"].balance
+    original_destination_balance = tools.ACCOUNTS["ACC-1002"].balance
+    original_tampered_destination_balance = tools.ACCOUNTS["ACC-1003"].balance
+
+    # Simulate unauthorized modification of the persisted destination.
+    with approvals.sqlite3.connect(approvals.DB_PATH) as connection:
+        connection.execute("""
+            UPDATE approvals
+            SET destination_account_id = 'ACC-1003'
+            WHERE approval_id = ?
+        """, (approval_id,))
+
+    result = review_and_execute(
+        approval_id,
+        "USER-004",
+        True
+    )
+
+    approval = get_approval(approval_id)
+
+    assert result["decision"] == "DENY"
+    assert "integrity" in result["message"].lower()
+
+    assert approval["status"] == "BLOCKED"
+    assert approval["execution_status"] == "NOT_EXECUTED"
+
+    assert tools.ACCOUNTS["ACC-1001"].balance == original_source_balance
+    assert tools.ACCOUNTS["ACC-1002"].balance == original_destination_balance
+    assert tools.ACCOUNTS["ACC-1003"].balance == original_tampered_destination_balance

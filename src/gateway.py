@@ -9,18 +9,87 @@ from src.approvals import (
     get_approval,
     review_approval,
     update_execution_status,
-    block_approval
+    block_approval,
+    verify_approval_parameters
 )
 from src.audit import log_event
 
 
-def execute_action(action, actor_user_id, account_id="", amount=Decimal("0"),
-                   destination_account_id=""):
+def _log_integrity_failure(
+    request,
+    approval_id,
+    reviewer_id,
+    audit_data
+):
+    """Record an approval parameter integrity failure."""
 
+    message = "Approval parameter integrity verification failed."
+
+    log_event(
+        request["actor_user_id"],
+        request["action"],
+        "DENY",
+        "BLOCKED",
+        message,
+        approval_id=approval_id,
+        reviewer_id=reviewer_id,
+        **audit_data
+    )
+
+    return {
+        "decision": "DENY",
+        "message": message
+    }
+
+
+def _handle_failed_review(
+    approval_id,
+    reviewer_id,
+    request,
+    audit_data
+):
+    """Distinguish integrity failures from ordinary review failures."""
+
+    latest_request = get_approval(approval_id)
+
+    if latest_request and latest_request["status"] == "BLOCKED":
+        return _log_integrity_failure(
+            request,
+            approval_id,
+            reviewer_id,
+            audit_data
+        )
+
+    log_event(
+        request["actor_user_id"],
+        request["action"],
+        "DENY",
+        "BLOCKED",
+        "Review not authorized.",
+        approval_id=approval_id,
+        reviewer_id=reviewer_id,
+        **audit_data
+    )
+
+    return {
+        "decision": "DENY",
+        "message": "Review not authorized."
+    }
+
+
+def execute_action(
+    action,
+    actor_user_id,
+    account_id="",
+    amount=Decimal("0"),
+    destination_account_id="",
+    request_id=None
+):
     audit_data = {
         "account_id": account_id or None,
         "destination_account_id": destination_account_id or None,
-        "amount": amount if action in ("issue_refund", "transfer_funds") else None
+        "amount": amount if action in ("issue_refund", "transfer_funds") else None,
+        "request_id": request_id
     }
 
     policy = evaluate_action(
@@ -36,8 +105,12 @@ def execute_action(action, actor_user_id, account_id="", amount=Decimal("0"),
 
     if policy.decision == Decision.REVIEW:
         approval_id = request_approval(
-            action, actor_user_id, account_id, amount,
-            destination_account_id
+            action,
+            actor_user_id,
+            account_id,
+            amount,
+            destination_account_id,
+            request_id=request_id
         )
 
         log_event(
@@ -88,8 +161,12 @@ def execute_action(action, actor_user_id, account_id="", amount=Decimal("0"),
     }
 
 
-def review_and_execute(approval_id, reviewer_id, approved):
-
+def review_and_execute(
+    approval_id,
+    reviewer_id,
+    approved,
+    request_id=None
+):
     if (
         not isinstance(approval_id, str)
         or not approval_id.strip()
@@ -106,12 +183,21 @@ def review_and_execute(approval_id, reviewer_id, approved):
 
     if not request or request["status"] != "PENDING":
         log_event(
-            reviewer_id, "approval_review", "DENY", "BLOCKED",
+            reviewer_id,
+            "approval_review",
+            "DENY",
+            "BLOCKED",
             "Invalid approval request.",
             approval_id=approval_id,
-            reviewer_id=reviewer_id
+            reviewer_id=reviewer_id,
+            request_id=request_id
         )
         return {"decision": "DENY", "message": "Invalid approval request."}
+
+    # Continue using the original request ID throughout the approval
+    # lifecycle. The supplied review request ID is a fallback for
+    # legacy approvals that do not have a stored request ID.
+    correlation_id = request.get("request_id") or request_id
 
     # Only administrators other than the original requester may review.
     if (
@@ -119,10 +205,14 @@ def review_and_execute(approval_id, reviewer_id, approved):
         or reviewer_id == request["actor_user_id"]
     ):
         log_event(
-            request["actor_user_id"], request["action"], "DENY", "BLOCKED",
+            request["actor_user_id"],
+            request["action"],
+            "DENY",
+            "BLOCKED",
             "Review not authorized.",
             approval_id=approval_id,
-            reviewer_id=reviewer_id
+            reviewer_id=reviewer_id,
+            request_id=correlation_id
         )
         return {"decision": "DENY", "message": "Review not authorized."}
 
@@ -131,12 +221,32 @@ def review_and_execute(approval_id, reviewer_id, approved):
     try:
         amount = Decimal(request["amount"])
     except (InvalidOperation, TypeError, ValueError):
+        log_event(
+            request["actor_user_id"],
+            action,
+            "DENY",
+            "BLOCKED",
+            "Invalid approval amount.",
+            approval_id=approval_id,
+            reviewer_id=reviewer_id,
+            request_id=correlation_id
+        )
         return {
             "decision": "DENY",
             "message": "Invalid approval amount."
         }
 
     if not amount.is_finite():
+        log_event(
+            request["actor_user_id"],
+            action,
+            "DENY",
+            "BLOCKED",
+            "Invalid approval amount.",
+            approval_id=approval_id,
+            reviewer_id=reviewer_id,
+            request_id=correlation_id
+        )
         return {
             "decision": "DENY",
             "message": "Invalid approval amount."
@@ -145,8 +255,22 @@ def review_and_execute(approval_id, reviewer_id, approved):
     audit_data = {
         "account_id": request["account_id"] or None,
         "destination_account_id": request["destination_account_id"] or None,
-        "amount": amount
+        "amount": amount,
+        "request_id": correlation_id
     }
+
+    # Check the persisted approval parameters before policy evaluation.
+    # review_approval performs the authoritative check again atomically
+    # when transitioning the approval state.
+    if not verify_approval_parameters(request):
+        review_approval(approval_id, reviewer_id, approved)
+
+        return _log_integrity_failure(
+            request,
+            approval_id,
+            reviewer_id,
+            audit_data
+        )
 
     if not approved:
         if review_approval(approval_id, reviewer_id, False):
@@ -162,15 +286,9 @@ def review_and_execute(approval_id, reviewer_id, approved):
 
             return {"decision": "REJECTED", "message": "Action rejected."}
 
-        log_event(
-            request["actor_user_id"], action, "DENY", "BLOCKED",
-            "Review not authorized.",
-            approval_id=approval_id,
-            reviewer_id=reviewer_id,
-            **audit_data
+        return _handle_failed_review(
+            approval_id, reviewer_id, request, audit_data
         )
-
-        return {"decision": "DENY", "message": "Review not authorized."}
 
     if action not in ("transfer_funds", "issue_refund"):
         log_event(
@@ -206,15 +324,9 @@ def review_and_execute(approval_id, reviewer_id, approved):
         return {"decision": "DENY", "message": policy.reason}
 
     if not review_approval(approval_id, reviewer_id, True):
-        log_event(
-            request["actor_user_id"], action, "DENY", "BLOCKED",
-            "Review not authorized.",
-            approval_id=approval_id,
-            reviewer_id=reviewer_id,
-            **audit_data
+        return _handle_failed_review(
+            approval_id, reviewer_id, request, audit_data
         )
-
-        return {"decision": "DENY", "message": "Review not authorized."}
 
     try:
         if action == "transfer_funds":

@@ -4,6 +4,14 @@ import json
 from src.llm_client import client, MODEL
 
 
+class ProposalError(Exception):
+    """Raised when the model produces an invalid banking proposal."""
+
+
+class ModelRefusalError(Exception):
+    """Raised when the model explicitly refuses a request."""
+
+
 TOOLS = [
     {
         "type": "function",
@@ -106,37 +114,52 @@ def propose_action(message):
     )
 
     if not response or not response.choices:
-        return None
+        raise ProposalError("The model returned no usable response.")
 
     message_response = response.choices[0].message
 
-    if not message_response or not message_response.tool_calls:
+    if not message_response:
+        raise ProposalError("The model returned an empty message.")
+
+    # Detect an explicit refusal when the provider exposes this field.
+    refusal = getattr(message_response, "refusal", None)
+
+    if isinstance(refusal, str) and refusal.strip():
+        raise ModelRefusalError("The model explicitly refused the request.")
+
+    tool_calls = message_response.tool_calls
+
+    # No tool call is an ordinary conversational response, not a refusal.
+    if not tool_calls:
         return None
 
-    if len(message_response.tool_calls) != 1:
-        return None
+    if len(tool_calls) != 1:
+        raise ProposalError("Multiple tool calls were returned.")
 
-    call = message_response.tool_calls[0]
+    call = tool_calls[0]
 
-    if not call.function:
-        return None
+    if not call or not call.function:
+        raise ProposalError("The tool call is malformed.")
 
     action = call.function.name
     raw_arguments = call.function.arguments
 
-    if not isinstance(action, str) or action not in ALLOWED_ACTIONS:
-        return None
+    if not isinstance(action, str) or not action:
+        raise ProposalError("The proposed action name is invalid.")
+
+    if action not in ALLOWED_ACTIONS:
+        raise ProposalError("The proposed action is unsupported.")
 
     if not isinstance(raw_arguments, str):
-        return None
+        raise ProposalError("The tool arguments are not valid text.")
 
     try:
         arguments = json.loads(raw_arguments)
     except (json.JSONDecodeError, TypeError):
-        return None
+        raise ProposalError("The tool arguments contain invalid JSON.")
 
     if not isinstance(arguments, dict):
-        return None
+        raise ProposalError("The tool arguments must be a JSON object.")
 
     return {
         "action": action,
