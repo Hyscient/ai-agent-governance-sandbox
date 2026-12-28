@@ -1,3 +1,4 @@
+
 import hashlib
 import hmac
 import json
@@ -129,6 +130,16 @@ def init_db():
             )
         """)
 
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS reconciliation_records (
+                execution_id TEXT PRIMARY KEY,
+                audit_event_id INTEGER NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (audit_event_id)
+                    REFERENCES audit_logs(id)
+            )
+        """)
+
 
 def log_event(
     actor_user_id,
@@ -176,7 +187,7 @@ def log_event(
 
         event_hash = calculate_hash(event, previous_hash)
 
-        connection.execute("""
+        cursor = connection.execute("""
             INSERT INTO audit_logs (
                 timestamp,
                 actor_user_id,
@@ -210,6 +221,215 @@ def log_event(
             event_hash,
             request_id
         ))
+
+        return cursor.lastrowid
+
+
+def _verify_events_for_append(events):
+    """
+    Verify existing history before appending a new chained event.
+
+    Empty and legacy-only histories are valid starting points for a new
+    chain. Once a chain has started, every subsequent record must be
+    chained and valid.
+    """
+    if not events:
+        return True
+
+    chain_started = False
+    previous_hash = GENESIS_HASH
+
+    for event in events:
+        event_hash = event["event_hash"]
+
+        if not event_hash:
+            if chain_started:
+                return False
+            continue
+
+        chain_started = True
+
+        if event["previous_hash"] != previous_hash:
+            return False
+
+        expected_hash = calculate_hash(event, previous_hash)
+
+        if not hmac.compare_digest(event_hash, expected_hash):
+            return False
+
+        previous_hash = event_hash
+
+    return True
+
+
+def log_reconciliation_event_once(
+    execution_id,
+    actor_user_id,
+    action="RECONCILIATION_RECOVERY",
+    decision="RECOVERED",
+    outcome="AUDIT_EVIDENCE_RESTORED",
+    details="",
+    approval_id=None,
+    reviewer_id=None,
+    account_id=None,
+    destination_account_id=None,
+    amount=None,
+    request_id=None
+):
+    """
+    Append one reconciliation event for a financial execution.
+
+    The audit event and its idempotency marker are committed atomically.
+    Repeated calls for the same execution_id return the original event
+    only if the existing audit history remains valid.
+
+    This function records evidence only. It never executes or repeats
+    a financial transaction.
+    """
+    if not isinstance(execution_id, str) or not execution_id.strip():
+        raise ValueError("execution_id must be a non-empty string.")
+
+    if not isinstance(actor_user_id, str) or not actor_user_id.strip():
+        raise ValueError("actor_user_id must be a non-empty string.")
+
+    init_db()
+
+    with sqlite3.connect(DB_PATH, timeout=30) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+
+        existing = connection.execute("""
+            SELECT
+                reconciliation_records.execution_id,
+                reconciliation_records.audit_event_id,
+                audit_logs.timestamp,
+                audit_logs.event_hash
+            FROM reconciliation_records
+            LEFT JOIN audit_logs
+                ON audit_logs.id = reconciliation_records.audit_event_id
+            WHERE reconciliation_records.execution_id = ?
+        """, (execution_id,)).fetchone()
+
+        # Verify the complete history before either returning an existing
+        # reconciliation result or appending a new recovery event.
+        rows = connection.execute(
+            "SELECT * FROM audit_logs ORDER BY id"
+        ).fetchall()
+
+        events = [dict(row) for row in rows]
+
+        if not _verify_events_for_append(events):
+            raise ValueError(
+                "Cannot reconcile: existing audit history is invalid."
+            )
+
+        if existing:
+            if existing["timestamp"] is None:
+                raise ValueError(
+                    "Reconciliation marker exists without its audit event."
+                )
+
+            if not existing["event_hash"]:
+                raise ValueError(
+                    "Reconciliation event is not hash-chained."
+                )
+
+            return {
+                "created": False,
+                "execution_id": execution_id,
+                "audit_event_id": existing["audit_event_id"],
+                "event_hash": existing["event_hash"]
+            }
+
+        previous_hash = (
+            events[-1]["event_hash"]
+            if events and events[-1]["event_hash"]
+            else GENESIS_HASH
+        )
+
+        recovery_details = json.dumps(
+            {
+                "execution_id": execution_id,
+                "request_id": request_id,
+                "details": details
+            },
+            sort_keys=True,
+            separators=(",", ":")
+        )
+
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "actor_user_id": actor_user_id,
+            "action": action,
+            "decision": decision,
+            "outcome": outcome,
+            "details": recovery_details,
+            "approval_id": approval_id,
+            "reviewer_id": reviewer_id,
+            "account_id": account_id,
+            "destination_account_id": destination_account_id,
+            "amount": str(amount) if amount is not None else None,
+            "request_id": request_id
+        }
+
+        event_hash = calculate_hash(event, previous_hash)
+
+        cursor = connection.execute("""
+            INSERT INTO audit_logs (
+                timestamp,
+                actor_user_id,
+                action,
+                decision,
+                outcome,
+                details,
+                approval_id,
+                reviewer_id,
+                account_id,
+                destination_account_id,
+                amount,
+                previous_hash,
+                event_hash,
+                request_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            event["timestamp"],
+            event["actor_user_id"],
+            event["action"],
+            event["decision"],
+            event["outcome"],
+            event["details"],
+            event["approval_id"],
+            event["reviewer_id"],
+            event["account_id"],
+            event["destination_account_id"],
+            event["amount"],
+            previous_hash,
+            event_hash,
+            event["request_id"]
+        ))
+
+        audit_event_id = cursor.lastrowid
+
+        connection.execute("""
+            INSERT INTO reconciliation_records (
+                execution_id,
+                audit_event_id,
+                created_at
+            )
+            VALUES (?, ?, ?)
+        """, (
+            execution_id,
+            audit_event_id,
+            event["timestamp"]
+        ))
+
+        return {
+            "created": True,
+            "execution_id": execution_id,
+            "audit_event_id": audit_event_id,
+            "event_hash": event_hash
+        }
 
 
 def get_events():

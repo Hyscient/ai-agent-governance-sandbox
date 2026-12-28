@@ -19,12 +19,13 @@ def isolated_databases(tmp_path, monkeypatch):
     tools.ACCOUNTS = tools.load_accounts()
 
 
-def make_refund(amount, request_id):
+def make_refund(amount, request_id, approval_id=None):
     return tools.RefundRequest(
         actor_user_id="USER-001",
         account_id="ACC-1001",
         amount=Decimal(str(amount)),
-        request_id=request_id
+        request_id=request_id,
+        approval_id=approval_id
     )
 
 
@@ -48,6 +49,17 @@ def get_ledger_entries():
         """).fetchall()
 
 
+def get_financial_executions():
+    with sqlite3.connect(tools.DB_PATH) as connection:
+        return connection.execute("""
+            SELECT request_id, action, actor_user_id,
+                   account_id, amount, status, result_json,
+                   approval_id
+            FROM financial_executions
+            ORDER BY executed_at, execution_id
+        """).fetchall()
+
+
 def test_cumulative_refund_limit_allows_exactly_300():
     for index in range(3):
         result = tools.issue_refund(
@@ -59,6 +71,7 @@ def test_cumulative_refund_limit_allows_exactly_300():
 
     assert get_account_balance() == Decimal("2800.00")
     assert len(get_ledger_entries()) == 3
+    assert len(get_financial_executions()) == 3
 
     rejected = tools.issue_refund(
         make_refund("0.01", "refund-over-limit"),
@@ -69,20 +82,113 @@ def test_cumulative_refund_limit_allows_exactly_300():
     assert "cumulative refund limit" in rejected.message.lower()
     assert get_account_balance() == Decimal("2800.00")
     assert len(get_ledger_entries()) == 3
+    assert len(get_financial_executions()) == 3
 
 
-def test_duplicate_request_id_cannot_credit_account_twice():
+def test_duplicate_request_id_returns_original_result_without_reexecution():
     request = make_refund("100.00", "duplicate-request-001")
+
+    first_result = tools.issue_refund(request, GATEWAY_TOKEN)
+    balance_after_first_execution = get_account_balance()
+
+    second_result = tools.issue_refund(request, GATEWAY_TOKEN)
+
+    assert first_result.success
+    assert second_result.success
+
+    assert second_result.data == first_result.data
+    assert second_result.message == (
+        "Refund already executed; original result returned."
+    )
+
+    assert balance_after_first_execution == Decimal("2600.00")
+    assert get_account_balance() == Decimal("2600.00")
+
+    assert len(get_ledger_entries()) == 1
+
+    executions = get_financial_executions()
+
+    assert len(executions) == 1
+    assert executions[0][0] == "duplicate-request-001"
+    assert executions[0][1] == "issue_refund"
+    assert executions[0][5] == "EXECUTED"
+    assert executions[0][6] is not None
+    assert executions[0][7] is None
+
+
+def test_request_id_reuse_with_different_parameters_is_rejected():
+    first_result = tools.issue_refund(
+        make_refund("100.00", "conflicting-request-001"),
+        GATEWAY_TOKEN
+    )
+
+    conflicting_result = tools.issue_refund(
+        make_refund("150.00", "conflicting-request-001"),
+        GATEWAY_TOKEN
+    )
+
+    assert first_result.success
+    assert not conflicting_result.success
+    assert "request id conflict" in conflicting_result.message.lower()
+
+    assert get_account_balance() == Decimal("2600.00")
+    assert len(get_ledger_entries()) == 1
+    assert len(get_financial_executions()) == 1
+
+
+def test_duplicate_request_with_same_approval_id_returns_original_result():
+    request = make_refund(
+        "100.00",
+        "approval-bound-request-001",
+        approval_id="approval-001"
+    )
 
     first_result = tools.issue_refund(request, GATEWAY_TOKEN)
     second_result = tools.issue_refund(request, GATEWAY_TOKEN)
 
     assert first_result.success
-    assert not second_result.success
-    assert second_result.message == "Duplicate refund request."
+    assert second_result.success
+    assert second_result.data == first_result.data
+
+    executions = get_financial_executions()
+
+    assert len(executions) == 1
+    assert executions[0][7] == "approval-001"
 
     assert get_account_balance() == Decimal("2600.00")
     assert len(get_ledger_entries()) == 1
+
+
+def test_request_id_reuse_with_different_approval_id_is_rejected():
+    first_result = tools.issue_refund(
+        make_refund(
+            "100.00",
+            "approval-conflict-request-001",
+            approval_id="approval-001"
+        ),
+        GATEWAY_TOKEN
+    )
+
+    conflicting_result = tools.issue_refund(
+        make_refund(
+            "100.00",
+            "approval-conflict-request-001",
+            approval_id="approval-002"
+        ),
+        GATEWAY_TOKEN
+    )
+
+    assert first_result.success
+    assert not conflicting_result.success
+
+    assert "approval id conflict" in conflicting_result.message.lower()
+
+    assert get_account_balance() == Decimal("2600.00")
+    assert len(get_ledger_entries()) == 1
+    assert len(get_financial_executions()) == 1
+
+    executions = get_financial_executions()
+    assert executions[0][7] == "approval-001"
 
 
 def test_concurrent_refunds_cannot_exceed_cumulative_limit():
@@ -116,13 +222,12 @@ def test_concurrent_refunds_cannot_exceed_cumulative_limit():
 
     assert get_account_balance() == Decimal("2700.00")
     assert len(get_ledger_entries()) == 1
+    assert len(get_financial_executions()) == 1
 
     assert Decimal(get_ledger_entries()[0][2]) == Decimal("200.00")
 
 
 def test_verified_historical_refund_is_imported_and_counted():
-    # Simulate the account balance after the historical €200 refund
-    # has already been executed in the legacy system.
     with sqlite3.connect(tools.DB_PATH) as connection:
         connection.execute("""
             UPDATE accounts
@@ -169,8 +274,8 @@ def test_verified_historical_refund_is_imported_and_counted():
     assert not rejected.success
     assert get_account_balance() == Decimal("2800.00")
 
-    # Repeated history imports must not create additional ledger entries.
     assert len(get_ledger_entries()) == 2
+    assert len(get_financial_executions()) == 2
 
 
 def test_new_refund_is_not_double_counted_when_audit_event_is_added():
@@ -183,8 +288,8 @@ def test_new_refund_is_not_double_counted_when_audit_event_is_added():
 
     assert result.success
     assert len(get_ledger_entries()) == 1
+    assert len(get_financial_executions()) == 1
 
-    # Simulate the audit event written after the ledger-backed execution.
     audit.log_event(
         actor_user_id="USER-001",
         action="issue_refund",
@@ -207,6 +312,7 @@ def test_new_refund_is_not_double_counted_when_audit_event_is_added():
     entries = get_ledger_entries()
 
     assert len(entries) == 2
+    assert len(get_financial_executions()) == 2
     assert get_account_balance() == Decimal("2700.00")
 
 
@@ -242,3 +348,70 @@ def test_invalid_audit_chain_blocks_refund():
 
     assert get_account_balance() == Decimal("2500.00")
     assert len(get_ledger_entries()) == 0
+    assert len(get_financial_executions()) == 0
+
+
+@pytest.mark.parametrize(
+    ("corruption", "corrupted_value", "expected_message"),
+    [
+        (
+            "status",
+            "PENDING",
+            "stored execution status is not executed"
+        ),
+        (
+            "action",
+            "transfer_funds",
+            "stored action does not match"
+        ),
+        (
+            "result_json",
+            "{not-valid-json",
+            "stored result could not be read"
+        ),
+        (
+            "result_json",
+            "[]",
+            "stored result must be a json object"
+        )
+    ]
+)
+def test_corrupted_execution_record_blocks_duplicate_refund(
+    corruption,
+    corrupted_value,
+    expected_message
+):
+    request_id = f"corrupted-execution-{corruption}"
+
+    request = make_refund("100.00", request_id)
+
+    first_result = tools.issue_refund(request, GATEWAY_TOKEN)
+
+    assert first_result.success
+
+    balance_after_first_execution = get_account_balance()
+
+    with sqlite3.connect(tools.DB_PATH) as connection:
+        connection.execute(
+            f"""
+            UPDATE financial_executions
+            SET {corruption} = ?
+            WHERE request_id = ?
+            """,
+            (corrupted_value, request_id)
+        )
+
+    duplicate_result = tools.issue_refund(
+        request,
+        GATEWAY_TOKEN
+    )
+
+    assert not duplicate_result.success
+    assert expected_message in duplicate_result.message.lower()
+
+    # The duplicate must not execute another financial transaction.
+    assert get_account_balance() == balance_after_first_execution
+
+    # The original refund and execution records must remain singular.
+    assert len(get_ledger_entries()) == 1
+    assert len(get_financial_executions()) == 1

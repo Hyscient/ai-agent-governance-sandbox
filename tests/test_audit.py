@@ -1,3 +1,4 @@
+
 import hashlib
 import json
 import sqlite3
@@ -414,3 +415,223 @@ def test_checkpoint_requires_hmac_secret(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError):
         audit.create_audit_checkpoint()
+
+
+# Reconciliation tests
+
+
+def test_reconciliation_creates_audit_event_and_marker(audit_db):
+    result = audit.log_reconciliation_event_once(
+        execution_id="execution-001",
+        actor_user_id="SYSTEM-RECONCILIATION",
+        action="RECONCILIATION_RECOVERY",
+        request_id="request-001",
+        account_id="ACC-1001",
+        amount="75.00",
+        details="Financial execution existed without its audit event."
+    )
+
+    events = audit.get_events()
+
+    assert result["created"] is True
+    assert result["execution_id"] == "execution-001"
+    assert result["audit_event_id"] == events[0]["id"]
+    assert len(events) == 1
+    assert events[0]["action"] == "RECONCILIATION_RECOVERY"
+    assert events[0]["request_id"] == "request-001"
+    assert events[0]["account_id"] == "ACC-1001"
+    assert events[0]["amount"] == "75.00"
+    assert audit.verify_audit_chain() is True
+
+    recovery_details = json.loads(events[0]["details"])
+    assert recovery_details["execution_id"] == "execution-001"
+
+    with sqlite3.connect(audit.DB_PATH) as connection:
+        marker = connection.execute("""
+            SELECT execution_id, audit_event_id
+            FROM reconciliation_records
+            WHERE execution_id = ?
+        """, ("execution-001",)).fetchone()
+
+    assert marker == ("execution-001", result["audit_event_id"])
+
+
+def test_reconciliation_retry_does_not_duplicate_event(audit_db):
+    first = audit.log_reconciliation_event_once(
+        execution_id="execution-002",
+        actor_user_id="SYSTEM-RECONCILIATION",
+        request_id="request-002"
+    )
+
+    second = audit.log_reconciliation_event_once(
+        execution_id="execution-002",
+        actor_user_id="SYSTEM-RECONCILIATION",
+        request_id="request-002"
+    )
+
+    events = audit.get_events()
+
+    assert first["created"] is True
+    assert second["created"] is False
+    assert second["audit_event_id"] == first["audit_event_id"]
+    assert second["event_hash"] == first["event_hash"]
+    assert len(events) == 1
+
+    with sqlite3.connect(audit.DB_PATH) as connection:
+        marker_count = connection.execute("""
+            SELECT COUNT(*)
+            FROM reconciliation_records
+            WHERE execution_id = ?
+        """, ("execution-002",)).fetchone()[0]
+
+    assert marker_count == 1
+    assert audit.verify_audit_chain() is True
+
+
+def test_different_execution_ids_create_separate_recovery_events(audit_db):
+    first = audit.log_reconciliation_event_once(
+        execution_id="execution-003",
+        actor_user_id="SYSTEM-RECONCILIATION"
+    )
+
+    second = audit.log_reconciliation_event_once(
+        execution_id="execution-004",
+        actor_user_id="SYSTEM-RECONCILIATION"
+    )
+
+    events = audit.get_events()
+
+    assert first["created"] is True
+    assert second["created"] is True
+    assert first["audit_event_id"] != second["audit_event_id"]
+    assert len(events) == 2
+    assert audit.verify_audit_chain() is True
+
+
+def test_reconciliation_rejects_invalid_audit_chain(audit_db):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    with sqlite3.connect(audit.DB_PATH) as connection:
+        connection.execute("""
+            UPDATE audit_logs
+            SET outcome = 'MODIFIED'
+            WHERE id = 1
+        """)
+
+    with pytest.raises(ValueError, match="audit history is invalid"):
+        audit.log_reconciliation_event_once(
+            execution_id="execution-005",
+            actor_user_id="SYSTEM-RECONCILIATION"
+        )
+
+    assert len(audit.get_events()) == 1
+
+    with sqlite3.connect(audit.DB_PATH) as connection:
+        marker_count = connection.execute("""
+            SELECT COUNT(*) FROM reconciliation_records
+        """).fetchone()[0]
+
+    assert marker_count == 0
+
+
+def test_reconciliation_can_start_chain_in_empty_database(audit_db):
+    assert audit.get_events() == []
+
+    result = audit.log_reconciliation_event_once(
+        execution_id="execution-006",
+        actor_user_id="SYSTEM-RECONCILIATION"
+    )
+
+    assert result["created"] is True
+    assert len(audit.get_events()) == 1
+    assert audit.verify_audit_chain() is True
+
+
+def test_reconciliation_can_start_chain_after_legacy_records(audit_db):
+    with sqlite3.connect(audit.DB_PATH) as connection:
+        connection.execute("""
+            CREATE TABLE audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                actor_user_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                details TEXT
+            )
+        """)
+
+        connection.execute("""
+            INSERT INTO audit_logs (
+                timestamp,
+                actor_user_id,
+                action,
+                decision,
+                outcome,
+                details
+            )
+            VALUES (
+                '2026-01-01T00:00:00+00:00',
+                'USER-001',
+                'read_balance',
+                'ALLOW',
+                'EXECUTED',
+                'Legacy event'
+            )
+        """)
+
+    result = audit.log_reconciliation_event_once(
+        execution_id="execution-007",
+        actor_user_id="SYSTEM-RECONCILIATION"
+    )
+
+    events = audit.get_events()
+
+    assert result["created"] is True
+    assert len(events) == 2
+    assert events[0]["event_hash"] is None
+    assert events[1]["event_hash"] is not None
+    assert events[1]["previous_hash"] == audit.GENESIS_HASH
+
+    status = audit.get_audit_integrity_status()
+
+    assert status["integrity_status"] == "PARTIALLY_VERIFIED"
+    assert status["legacy_records"] == 1
+    assert status["hash_chained_records"] == 1
+    assert status["chain_valid"] is True
+
+
+def test_reconciliation_rejects_missing_hash_after_chain_starts(audit_db):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    audit.log_event(
+        "USER-001",
+        "issue_refund",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    with sqlite3.connect(audit.DB_PATH) as connection:
+        connection.execute("""
+            UPDATE audit_logs
+            SET event_hash = NULL
+            WHERE id = 2
+        """)
+
+    with pytest.raises(ValueError, match="audit history is invalid"):
+        audit.log_reconciliation_event_once(
+            execution_id="execution-008",
+            actor_user_id="SYSTEM-RECONCILIATION"
+        )
+
+    assert len(audit.get_events()) == 2

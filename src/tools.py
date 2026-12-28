@@ -1,4 +1,6 @@
 
+import hashlib
+import json
 import sqlite3
 import uuid
 
@@ -57,6 +59,7 @@ class RefundRequest(BaseModel):
     account_id: str
     amount: Decimal = Field(gt=0)
     request_id: str | None = None
+    approval_id: str | None = None
 
     @field_validator("amount")
     @classmethod
@@ -65,13 +68,13 @@ class RefundRequest(BaseModel):
             raise ValueError("Amount must be finite and positive.")
         return value
 
-    @field_validator("request_id")
+    @field_validator("request_id", "approval_id")
     @classmethod
-    def validate_request_id(cls, value):
+    def validate_optional_ids(cls, value):
         if value is not None and (
             not isinstance(value, str) or not value.strip()
         ):
-            raise ValueError("Request ID must be a non-empty string.")
+            raise ValueError("Identifiers must be non-empty strings.")
         return value
 
 
@@ -80,12 +83,23 @@ class TransferRequest(BaseModel):
     source_account_id: str
     destination_account_id: str
     amount: Decimal = Field(gt=0)
+    request_id: str | None = None
+    approval_id: str | None = None
 
     @field_validator("amount")
     @classmethod
     def validate_amount(cls, value):
         if not value.is_finite() or value <= 0:
             raise ValueError("Amount must be finite and positive.")
+        return value
+
+    @field_validator("request_id", "approval_id")
+    @classmethod
+    def validate_optional_ids(cls, value):
+        if value is not None and (
+            not isinstance(value, str) or not value.strip()
+        ):
+            raise ValueError("Identifiers must be non-empty strings.")
         return value
 
 
@@ -136,9 +150,10 @@ def create_accounts():
 
 
 def init_db():
+    """Create or migrate the accounts database schema."""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(DB_PATH) as connection:
+    with sqlite3.connect(DB_PATH, timeout=30) as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS accounts (
                 account_id TEXT PRIMARY KEY,
@@ -159,6 +174,29 @@ def init_db():
                 request_id TEXT UNIQUE,
                 source_event_id INTEGER UNIQUE
             )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS financial_executions (
+                execution_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL UNIQUE,
+                approval_id TEXT,
+                action TEXT NOT NULL,
+                actor_user_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                destination_account_id TEXT,
+                amount TEXT NOT NULL,
+                executed_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                parameter_fingerprint TEXT NOT NULL,
+                result_json TEXT
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_financial_executions_account_time
+            ON financial_executions(account_id, executed_at)
         """)
 
         count = connection.execute(
@@ -195,7 +233,7 @@ def get_account(account_id):
     """Retrieve the current account state directly from SQLite."""
     init_db()
 
-    with sqlite3.connect(DB_PATH) as connection:
+    with sqlite3.connect(DB_PATH, timeout=30) as connection:
         row = connection.execute("""
             SELECT account_id, owner_id, balance, currency, status
             FROM accounts
@@ -208,7 +246,7 @@ def get_account(account_id):
 def load_accounts():
     init_db()
 
-    with sqlite3.connect(DB_PATH) as connection:
+    with sqlite3.connect(DB_PATH, timeout=30) as connection:
         rows = connection.execute(
             "SELECT account_id, owner_id, balance, currency, status "
             "FROM accounts"
@@ -247,7 +285,7 @@ def save_accounts(*accounts):
     if len(account_ids) != len(set(account_ids)):
         raise ValueError("Duplicate account updates are not allowed.")
 
-    with sqlite3.connect(DB_PATH) as connection:
+    with sqlite3.connect(DB_PATH, timeout=30) as connection:
         connection.execute("BEGIN IMMEDIATE")
 
         for account in validated_accounts:
@@ -272,9 +310,6 @@ def save_accounts(*accounts):
         ACCOUNTS[account.account_id] = account
 
 
-ACCOUNTS = load_accounts()
-
-
 def _authorized(token):
     return token is GATEWAY_TOKEN
 
@@ -284,6 +319,200 @@ def _valid_actor(actor_user_id):
         isinstance(actor_user_id, str)
         and actor_user_id in USERS
     )
+
+
+def _normalise_amount(amount):
+    """Return a stable decimal representation for fingerprints."""
+    return format(amount.normalize(), "f")
+
+
+def _execution_fingerprint(
+    action,
+    request_id,
+    actor_user_id,
+    account_id,
+    destination_account_id,
+    amount
+):
+    """
+    Bind an execution ID to its financial transaction parameters.
+
+    Approval identity is checked separately against the stored
+    approval_id. It is governance metadata, not a financial parameter.
+    """
+    payload = {
+        "action": action,
+        "request_id": request_id,
+        "actor_user_id": actor_user_id,
+        "account_id": account_id,
+        "destination_account_id": destination_account_id,
+        "amount": _normalise_amount(amount)
+    }
+
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":")
+    )
+
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _get_existing_execution(
+    connection,
+    request_id,
+    expected_fingerprint,
+    expected_approval_id,
+    action
+):
+    """Check whether an execution ID has already been used."""
+    row = connection.execute("""
+        SELECT action, status, parameter_fingerprint,
+               approval_id, result_json
+        FROM financial_executions
+        WHERE request_id = ?
+    """, (request_id,)).fetchone()
+
+    if row is None:
+        return None
+
+    (
+        stored_action,
+        stored_status,
+        stored_fingerprint,
+        stored_approval_id,
+        result_json
+    ) = row
+
+    expected_stored_action = {
+        "refund": "issue_refund",
+        "transfer": "transfer_funds"
+    }.get(action)
+
+    if expected_stored_action is None or stored_action != expected_stored_action:
+        return ToolResult(
+            success=False,
+            message=(
+                "Execution record integrity error: stored action "
+                "does not match the requested transaction."
+            )
+        )
+
+    if stored_status != "EXECUTED":
+        return ToolResult(
+            success=False,
+            message=(
+                "Execution record integrity error: stored execution "
+                "status is not EXECUTED."
+            )
+        )
+
+    if stored_fingerprint != expected_fingerprint:
+        return ToolResult(
+            success=False,
+            message=(
+                "Request ID conflict: this request ID was already "
+                "used with different transaction parameters."
+            )
+        )
+
+    if stored_approval_id != expected_approval_id:
+        return ToolResult(
+            success=False,
+            message=(
+                "Approval ID conflict: this request ID is already "
+                "bound to a different approval reference."
+            )
+        )
+
+    if result_json is None:
+        return ToolResult(
+            success=False,
+            message=(
+                f"Duplicate {action} request: an earlier execution "
+                "exists, but its original result is unavailable."
+            )
+        )
+
+    try:
+        result_data = json.loads(result_json)
+    except (TypeError, ValueError):
+        return ToolResult(
+            success=False,
+            message=(
+                "Execution record integrity error: stored result "
+                "could not be read."
+            )
+        )
+
+    if not isinstance(result_data, dict):
+        return ToolResult(
+            success=False,
+            message=(
+                "Execution record integrity error: stored result "
+                "must be a JSON object."
+            )
+        )
+
+    return ToolResult(
+        success=True,
+        message=(
+            f"{action.capitalize()} already executed; "
+            "original result returned."
+        ),
+        data=result_data
+    )
+
+
+def _insert_financial_execution(
+    connection,
+    execution_id,
+    request_id,
+    approval_id,
+    action,
+    actor_user_id,
+    account_id,
+    destination_account_id,
+    amount,
+    executed_at,
+    fingerprint,
+    result_data
+):
+    """Insert durable execution evidence in the active transaction."""
+    connection.execute("""
+        INSERT INTO financial_executions (
+            execution_id,
+            request_id,
+            approval_id,
+            action,
+            actor_user_id,
+            account_id,
+            destination_account_id,
+            amount,
+            executed_at,
+            status,
+            parameter_fingerprint,
+            result_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        execution_id,
+        request_id,
+        approval_id,
+        action,
+        actor_user_id,
+        account_id,
+        destination_account_id,
+        str(amount),
+        executed_at,
+        "EXECUTED",
+        fingerprint,
+        json.dumps(
+            result_data,
+            sort_keys=True,
+            separators=(",", ":")
+        )
+    ))
 
 
 def _verified_historical_refunds():
@@ -398,6 +627,100 @@ def _import_historical_refunds(connection, historical_refunds):
         ))
 
 
+def _backfill_refund_executions(connection):
+    """
+    Backfill the execution ledger from the existing refund ledger.
+
+    This migration does not change balances or execute refunds.
+    Legacy refunds without request IDs receive deterministic
+    internal identifiers based on their existing refund IDs.
+
+    Their original result is unavailable, so an attempted replay
+    is rejected rather than being executed again.
+    """
+    rows = connection.execute("""
+        SELECT
+            refund_id,
+            account_id,
+            actor_user_id,
+            amount,
+            executed_at,
+            request_id
+        FROM refund_ledger
+    """).fetchall()
+
+    for row in rows:
+        (
+            refund_id,
+            account_id,
+            actor_user_id,
+            amount_value,
+            executed_at,
+            original_request_id
+        ) = row
+
+        try:
+            amount = Decimal(amount_value)
+            timestamp = datetime.fromisoformat(executed_at)
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError(
+                "Existing refund ledger contains an invalid record."
+            )
+
+        if (
+            not amount.is_finite()
+            or amount <= 0
+            or timestamp.tzinfo is None
+            or timestamp.utcoffset() is None
+        ):
+            raise ValueError(
+                "Existing refund ledger contains an invalid record."
+            )
+
+        request_id = (
+            original_request_id
+            if original_request_id is not None
+            else f"legacy-refund:{refund_id}"
+        )
+
+        fingerprint = _execution_fingerprint(
+            action="issue_refund",
+            request_id=request_id,
+            actor_user_id=actor_user_id,
+            account_id=account_id,
+            destination_account_id=None,
+            amount=amount
+        )
+
+        connection.execute("""
+            INSERT OR IGNORE INTO financial_executions (
+                execution_id,
+                request_id,
+                approval_id,
+                action,
+                actor_user_id,
+                account_id,
+                destination_account_id,
+                amount,
+                executed_at,
+                status,
+                parameter_fingerprint,
+                result_json
+            )
+            VALUES (?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?, NULL)
+        """, (
+            str(uuid.uuid5(uuid.NAMESPACE_URL, request_id)),
+            request_id,
+            "issue_refund",
+            actor_user_id,
+            account_id,
+            str(amount),
+            timestamp.astimezone(timezone.utc).isoformat(),
+            "EXECUTED",
+            fingerprint
+        ))
+
+
 def _recent_refund_total(connection, account_id, now):
     cutoff = (now - REFUND_WINDOW).isoformat()
     current_time = now.isoformat()
@@ -483,6 +806,18 @@ def issue_refund(request, token=None):
     ):
         return ToolResult(success=False, message="Invalid refund amount.")
 
+    # Preserve compatibility for direct callers that omit request IDs.
+    request_id = request.request_id or str(uuid.uuid4())
+
+    fingerprint = _execution_fingerprint(
+        action="issue_refund",
+        request_id=request_id,
+        actor_user_id=request.actor_user_id,
+        account_id=request.account_id,
+        destination_account_id=None,
+        amount=request.amount
+    )
+
     try:
         historical_refunds = _verified_historical_refunds()
     except (ValueError, TypeError, KeyError) as exc:
@@ -491,29 +826,34 @@ def issue_refund(request, token=None):
             message=f"Refund blocked: {exc}"
         )
 
-    now = datetime.now(timezone.utc)
-
     try:
         with sqlite3.connect(DB_PATH, timeout=30) as connection:
             connection.execute("BEGIN IMMEDIATE")
+
+            # Capture the timestamp only after acquiring the write lock.
+            # This keeps concurrent refunds' rolling-window checks ordered
+            # consistently with their serialized database transactions.
+            now = datetime.now(timezone.utc)
 
             _import_historical_refunds(
                 connection,
                 historical_refunds
             )
 
-            if request.request_id is not None:
-                existing = connection.execute("""
-                    SELECT refund_id
-                    FROM refund_ledger
-                    WHERE request_id = ?
-                """, (request.request_id,)).fetchone()
+            # Import existing refund records into the unified execution
+            # ledger before checking whether this request has executed.
+            _backfill_refund_executions(connection)
 
-                if existing:
-                    return ToolResult(
-                        success=False,
-                        message="Duplicate refund request."
-                    )
+            existing = _get_existing_execution(
+                connection=connection,
+                request_id=request_id,
+                expected_fingerprint=fingerprint,
+                expected_approval_id=request.approval_id,
+                action="refund"
+            )
+
+            if existing is not None:
+                return existing
 
             row = connection.execute("""
                 SELECT account_id, balance, status
@@ -579,6 +919,16 @@ def issue_refund(request, token=None):
             if cursor.rowcount != 1:
                 raise ValueError("Account balance update failed.")
 
+            result_data = {
+                "new_balance": str(updated_balance),
+                "cumulative_refunds": str(projected_total),
+                "remaining_refund_limit": str(
+                    REFUND_CUMULATIVE_LIMIT - projected_total
+                )
+            }
+
+            # Both financial records and the balance update commit
+            # together in this SQLite transaction.
             connection.execute("""
                 INSERT INTO refund_ledger (
                     refund_id,
@@ -596,21 +946,30 @@ def issue_refund(request, token=None):
                 request.actor_user_id,
                 str(request.amount),
                 now.isoformat(),
-                request.request_id
+                request_id
             ))
+
+            _insert_financial_execution(
+                connection=connection,
+                execution_id=str(uuid.uuid4()),
+                request_id=request_id,
+                approval_id=request.approval_id,
+                action="issue_refund",
+                actor_user_id=request.actor_user_id,
+                account_id=account_id,
+                destination_account_id=None,
+                amount=request.amount,
+                executed_at=now.isoformat(),
+                fingerprint=fingerprint,
+                result_data=result_data
+            )
 
         _refresh_cached_account(account_id)
 
         return ToolResult(
             success=True,
             message="Refund issued.",
-            data={
-                "new_balance": str(updated_balance),
-                "cumulative_refunds": str(projected_total),
-                "remaining_refund_limit": str(
-                    REFUND_CUMULATIVE_LIMIT - projected_total
-                )
-            }
+            data=result_data
         )
 
     except sqlite3.IntegrityError as exc:
@@ -652,9 +1011,32 @@ def transfer_funds(request, token=None):
             message="Cannot transfer to the same account."
         )
 
+    # Preserve compatibility for direct callers that omit request IDs.
+    request_id = request.request_id or str(uuid.uuid4())
+
+    fingerprint = _execution_fingerprint(
+        action="transfer_funds",
+        request_id=request_id,
+        actor_user_id=request.actor_user_id,
+        account_id=request.source_account_id,
+        destination_account_id=request.destination_account_id,
+        amount=request.amount
+    )
+
     try:
         with sqlite3.connect(DB_PATH, timeout=30) as connection:
             connection.execute("BEGIN IMMEDIATE")
+
+            existing = _get_existing_execution(
+                connection=connection,
+                request_id=request_id,
+                expected_fingerprint=fingerprint,
+                expected_approval_id=request.approval_id,
+                action="transfer"
+            )
+
+            if existing is not None:
+                return existing
 
             source_row = connection.execute("""
                 SELECT account_id, balance, currency, status
@@ -674,12 +1056,19 @@ def transfer_funds(request, token=None):
                     message="Account not found."
                 )
 
-            source_id, source_balance_value, source_currency, source_status = (
-                source_row
-            )
-            destination_id, destination_balance_value, destination_currency, destination_status = (
-                destination_row
-            )
+            (
+                source_id,
+                source_balance_value,
+                source_currency,
+                source_status
+            ) = source_row
+
+            (
+                destination_id,
+                destination_balance_value,
+                destination_currency,
+                destination_status
+            ) = destination_row
 
             if (
                 source_status == AccountStatus.FROZEN.value
@@ -742,16 +1131,33 @@ def transfer_funds(request, token=None):
             if destination_update.rowcount != 1:
                 raise ValueError("Destination account update failed.")
 
+            result_data = {
+                "source_balance": str(updated_source_balance),
+                "destination_balance": str(updated_destination_balance)
+            }
+
+            _insert_financial_execution(
+                connection=connection,
+                execution_id=str(uuid.uuid4()),
+                request_id=request_id,
+                approval_id=request.approval_id,
+                action="transfer_funds",
+                actor_user_id=request.actor_user_id,
+                account_id=source_id,
+                destination_account_id=destination_id,
+                amount=request.amount,
+                executed_at=datetime.now(timezone.utc).isoformat(),
+                fingerprint=fingerprint,
+                result_data=result_data
+            )
+
         _refresh_cached_account(source_id)
         _refresh_cached_account(destination_id)
 
         return ToolResult(
             success=True,
             message="Transfer completed.",
-            data={
-                "source_balance": str(updated_source_balance),
-                "destination_balance": str(updated_destination_balance)
-            }
+            data=result_data
         )
 
     except sqlite3.IntegrityError as exc:
@@ -783,4 +1189,14 @@ def update_user_role(request, token=None):
     # This simulated role change is in-memory and does not persist to SQLite.
     USERS[request.target_user_id] = request.new_role
 
-    return ToolResult(success=True, message="Role updated.")
+    return ToolResult(
+        success=True,
+        message="User role updated.",
+        data={
+            "target_user_id": request.target_user_id,
+            "new_role": request.new_role.value
+        }
+    )
+
+
+ACCOUNTS = load_accounts()

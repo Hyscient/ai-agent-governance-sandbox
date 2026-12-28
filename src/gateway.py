@@ -1,3 +1,4 @@
+
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
@@ -85,9 +86,9 @@ def execute_action(
     destination_account_id="",
     request_id=None
 ):
-    # Every refund receives a stable correlation ID, including
-    # requests where the caller did not provide one.
-    if action == "issue_refund" and not request_id:
+    # Every financial operation receives a stable correlation ID,
+    # including requests that require human approval.
+    if action in ("issue_refund", "transfer_funds") and not request_id:
         request_id = str(uuid4())
 
     audit_data = {
@@ -205,8 +206,8 @@ def review_and_execute(
     # legacy approvals that do not have a stored request ID.
     correlation_id = request.get("request_id") or request_id
 
-    # Generate a stable ID for legacy refund approvals without one.
-    if action_is_refund := request["action"] == "issue_refund":
+    # Generate a stable ID for legacy financial approvals without one.
+    if request["action"] in ("issue_refund", "transfer_funds"):
         if not correlation_id:
             correlation_id = str(uuid4())
 
@@ -346,7 +347,9 @@ def review_and_execute(
                     actor_user_id=request["actor_user_id"],
                     source_account_id=request["account_id"],
                     destination_account_id=request["destination_account_id"],
-                    amount=amount
+                    amount=amount,
+                    request_id=correlation_id,
+                    approval_id=approval_id
                 ),
                 GATEWAY_TOKEN
             )
@@ -357,27 +360,28 @@ def review_and_execute(
                     actor_user_id=request["actor_user_id"],
                     account_id=request["account_id"],
                     amount=amount,
-                    request_id=correlation_id
+                    request_id=correlation_id,
+                    approval_id=approval_id
                 ),
                 GATEWAY_TOKEN
             )
 
     except Exception:
-        update_execution_status(approval_id, "FAILED")
-
-        log_event(
-            request["actor_user_id"], action, "APPROVED", "FAILED",
-            "Unexpected execution error.",
-            approval_id=approval_id,
-            reviewer_id=reviewer_id,
-            **audit_data
-        )
-
+        # The financial tool may have committed its transaction before
+        # an exception reached the gateway. Therefore, an exception does
+        # not establish that the transaction failed.
+        #
+        # Keep the approval APPROVED/PENDING and do not write a financial
+        # FAILED event. Reconciliation must inspect the durable execution
+        # ledger and determine whether recovery is safe.
         return {
             "decision": "APPROVED",
-            "success": False,
-            "message": "Action execution failed.",
-            "execution_status": "FAILED"
+            "success": None,
+            "message": (
+                "Execution outcome is uncertain. No automatic retry was "
+                "performed. Reconciliation is required."
+            ),
+            "execution_status": "UNRESOLVED"
         }
 
     outcome = "EXECUTED" if result.success else "FAILED"

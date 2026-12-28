@@ -236,6 +236,74 @@ def test_approved_transfer_can_fail_execution(monkeypatch):
     assert tools.ACCOUNTS["ACC-1002"].balance == original_destination_balance
 
 
+def test_post_commit_exception_leaves_execution_unresolved(monkeypatch):
+    request = execute_action(
+        "transfer_funds",
+        "USER-001",
+        "ACC-1001",
+        Decimal("200"),
+        "ACC-1002"
+    )
+
+    approval_id = request["approval_id"]
+    approval = get_approval(approval_id)
+    request_id = approval["request_id"]
+
+    original_transfer = gateway.tools.transfer_funds
+
+    def committed_then_raises(*args, **kwargs):
+        original_transfer(*args, **kwargs)
+        raise RuntimeError("Simulated exception after financial commit.")
+
+    monkeypatch.setattr(
+        gateway.tools,
+        "transfer_funds",
+        committed_then_raises
+    )
+
+    result = review_and_execute(
+        approval_id,
+        "USER-004",
+        True
+    )
+
+    updated_approval = get_approval(approval_id)
+
+    assert result["decision"] == "APPROVED"
+    assert result["success"] is None
+    assert result["execution_status"] == "UNRESOLVED"
+
+    assert updated_approval["status"] == "APPROVED"
+    assert updated_approval["execution_status"] == "PENDING"
+
+    # The transfer committed before the simulated exception.
+    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2300.00")
+    assert tools.ACCOUNTS["ACC-1002"].balance == Decimal("1400.00")
+
+    # The durable financial execution must exist exactly once.
+    with sqlite3.connect(tools.DB_PATH) as connection:
+        execution_count = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM financial_executions
+            WHERE request_id = ?
+            """,
+            (request_id,)
+        ).fetchone()[0]
+
+    assert execution_count == 1
+
+    # No misleading financial FAILED event should have been written.
+    approval_events = [
+        event for event in audit.get_events()
+        if event["approval_id"] == approval_id
+    ]
+
+    assert len(approval_events) == 1
+    assert approval_events[0]["decision"] == "REVIEW"
+    assert approval_events[0]["outcome"] == "PENDING"
+
+
 def test_approval_blocked_if_balance_changes():
     request = execute_action(
         "transfer_funds",

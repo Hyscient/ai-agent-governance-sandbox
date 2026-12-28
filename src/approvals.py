@@ -321,6 +321,137 @@ def update_execution_status(approval_id, status):
     return cursor.rowcount == 1
 
 
+def recover_execution_status(approval_id, execution_record):
+    """
+    Recover an approval's execution status from a verified financial
+    execution record.
+
+    This function never executes a financial operation. It only permits
+    APPROVED/PENDING -> APPROVED/EXECUTED when the supplied durable
+    execution record matches the persisted approval.
+
+    The caller must independently verify the financial execution record
+    against the authoritative financial ledger and audit evidence.
+    """
+
+    if (
+        not isinstance(approval_id, str)
+        or not approval_id.strip()
+        or not isinstance(execution_record, dict)
+    ):
+        return False
+
+    required_fields = {
+        "approval_id",
+        "request_id",
+        "action",
+        "actor_user_id",
+        "account_id",
+        "destination_account_id",
+        "amount",
+        "status"
+    }
+
+    if not required_fields.issubset(execution_record):
+        return False
+
+    # Only successful financial executions can repair approval status.
+    if execution_record.get("status") != "EXECUTED":
+        return False
+
+    record_approval_id = execution_record.get("approval_id")
+    record_request_id = execution_record.get("request_id")
+
+    if (
+        not isinstance(record_approval_id, str)
+        or record_approval_id != approval_id
+        or not isinstance(record_request_id, str)
+        or not record_request_id.strip()
+    ):
+        return False
+
+    init_db()
+
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+
+        row = connection.execute("""
+            SELECT *
+            FROM approvals
+            WHERE approval_id = ?
+              AND status = 'APPROVED'
+              AND execution_status = 'PENDING'
+        """, (approval_id,)).fetchone()
+
+        if row is None:
+            return False
+
+        approval = dict(row)
+
+        # A recoverable approval must have a previously recorded request ID.
+        # Legacy approvals without one require manual assessment.
+        stored_request_id = approval.get("request_id")
+
+        if (
+            not isinstance(stored_request_id, str)
+            or not stored_request_id.strip()
+            or not hmac.compare_digest(
+                stored_request_id,
+                record_request_id
+            )
+        ):
+            return False
+
+        # The original reviewer must remain identifiable and authorized.
+        reviewer_id = approval.get("reviewer_id")
+
+        if (
+            not isinstance(reviewer_id, str)
+            or not reviewer_id.strip()
+            or reviewer_id == approval["actor_user_id"]
+            or USERS.get(reviewer_id) != UserRole.ADMIN
+        ):
+            return False
+
+        # Verify the original approval's parameter fingerprint.
+        if not verify_approval_parameters(approval):
+            return False
+
+        # Match every financial parameter against the durable execution.
+        if (
+            execution_record.get("action") != approval["action"]
+            or execution_record.get("actor_user_id") != approval["actor_user_id"]
+            or execution_record.get("account_id") != approval["account_id"]
+            or execution_record.get("destination_account_id")
+            != approval["destination_account_id"]
+        ):
+            return False
+
+        try:
+            approval_amount = canonical_amount(approval["amount"])
+            execution_amount = canonical_amount(execution_record["amount"])
+        except (TypeError, ValueError):
+            return False
+
+        if approval_amount != execution_amount:
+            return False
+
+        cursor = connection.execute("""
+            UPDATE approvals
+            SET execution_status = 'EXECUTED'
+            WHERE approval_id = ?
+              AND status = 'APPROVED'
+              AND execution_status = 'PENDING'
+              AND request_id = ?
+        """, (
+            approval_id,
+            record_request_id
+        ))
+
+    return cursor.rowcount == 1
+
+
 def block_approval(approval_id, reviewer_id):
     if (
         not isinstance(approval_id, str)
