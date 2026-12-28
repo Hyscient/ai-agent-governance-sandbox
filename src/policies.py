@@ -1,3 +1,6 @@
+
+import sqlite3
+
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -44,6 +47,7 @@ def recent_refund_total(account_id):
     within the preceding 24 hours.
 
     Invalid audit history causes the calculation to fail closed.
+    The execution-time ledger in tools.py remains authoritative.
     """
 
     events = audit.get_events()
@@ -78,14 +82,14 @@ def recent_refund_total(account_id):
                 event["timestamp"]
             )
 
-            if timestamp.tzinfo is None:
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
                 raise ValueError(
                     "Audit timestamp has no timezone."
                 )
 
             timestamp = timestamp.astimezone(timezone.utc)
 
-            amount = Decimal(event["amount"])
+            amount = Decimal(str(event["amount"]))
 
             if not amount.is_finite() or amount <= 0:
                 raise ValueError(
@@ -106,6 +110,21 @@ def recent_refund_total(account_id):
             total += amount
 
     return total
+
+
+def _get_current_account(account_id):
+    """
+    Retrieve the current account state from SQLite.
+
+    Policy decisions must not rely on potentially stale
+    in-memory account balances or account attributes.
+    """
+    try:
+        return tools.get_account(account_id)
+    except (sqlite3.Error, ValueError, TypeError, InvalidOperation):
+        raise ValueError(
+            "Current account state could not be verified."
+        )
 
 
 def evaluate_action(
@@ -130,6 +149,8 @@ def evaluate_action(
     if not isinstance(action, str):
         return deny("Invalid action.")
 
+    account = None
+
     if action in (
         "read_balance",
         "issue_refund",
@@ -141,9 +162,15 @@ def evaluate_action(
         ):
             return deny("Invalid source account ID.")
 
-        account = tools.ACCOUNTS.get(account_id)
+        try:
+            account = _get_current_account(account_id)
+        except ValueError:
+            return deny(
+                "Action denied because current account state "
+                "could not be verified."
+            )
 
-        if not account:
+        if account is None:
             return deny("Source account not found.")
 
         if (
@@ -202,11 +229,17 @@ def evaluate_action(
         ):
             return deny("Invalid destination account ID.")
 
-        destination = tools.ACCOUNTS.get(
-            destination_account_id
-        )
+        try:
+            destination = _get_current_account(
+                destination_account_id
+            )
+        except ValueError:
+            return deny(
+                "Action denied because current account state "
+                "could not be verified."
+            )
 
-        if not destination:
+        if destination is None:
             return deny("Destination account not found.")
 
         if destination.status == tools.AccountStatus.FROZEN:

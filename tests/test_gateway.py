@@ -1,4 +1,6 @@
+
 from decimal import Decimal
+import sqlite3
 
 import pytest
 
@@ -244,7 +246,19 @@ def test_approval_blocked_if_balance_changes():
     )
 
     approval_id = request["approval_id"]
-    tools.ACCOUNTS["ACC-1001"].balance = Decimal("100.00")
+
+    # Change the authoritative SQLite balance, not just the cache.
+    with sqlite3.connect(tools.DB_PATH) as connection:
+        connection.execute(
+            """
+            UPDATE accounts
+            SET balance = ?
+            WHERE account_id = ?
+            """,
+            ("100.00", "ACC-1001")
+        )
+
+    tools.ACCOUNTS = tools.load_accounts()
 
     result = review_and_execute(
         approval_id,

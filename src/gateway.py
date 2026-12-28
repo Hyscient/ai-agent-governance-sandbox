@@ -1,5 +1,5 @@
-
 from decimal import Decimal, InvalidOperation
+from uuid import uuid4
 
 from src import tools
 from src.access import GATEWAY_TOKEN
@@ -85,6 +85,11 @@ def execute_action(
     destination_account_id="",
     request_id=None
 ):
+    # Every refund receives a stable correlation ID, including
+    # requests where the caller did not provide one.
+    if action == "issue_refund" and not request_id:
+        request_id = str(uuid4())
+
     audit_data = {
         "account_id": account_id or None,
         "destination_account_id": destination_account_id or None,
@@ -135,7 +140,8 @@ def execute_action(
         request = tools.RefundRequest(
             actor_user_id=actor_user_id,
             account_id=account_id,
-            amount=amount
+            amount=amount,
+            request_id=request_id
         )
         result = tools.issue_refund(request, GATEWAY_TOKEN)
 
@@ -198,6 +204,11 @@ def review_and_execute(
     # lifecycle. The supplied review request ID is a fallback for
     # legacy approvals that do not have a stored request ID.
     correlation_id = request.get("request_id") or request_id
+
+    # Generate a stable ID for legacy refund approvals without one.
+    if action_is_refund := request["action"] == "issue_refund":
+        if not correlation_id:
+            correlation_id = str(uuid4())
 
     # Only administrators other than the original requester may review.
     if (
@@ -345,7 +356,8 @@ def review_and_execute(
                 tools.RefundRequest(
                     actor_user_id=request["actor_user_id"],
                     account_id=request["account_id"],
-                    amount=amount
+                    amount=amount,
+                    request_id=correlation_id
                 ),
                 GATEWAY_TOKEN
             )

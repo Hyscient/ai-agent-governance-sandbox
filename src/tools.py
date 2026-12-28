@@ -1,15 +1,22 @@
 
 import sqlite3
-from decimal import Decimal
+import uuid
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from src import audit
 from src.access import GATEWAY_TOKEN
 
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "accounts.db"
+
+REFUND_WINDOW = timedelta(hours=24)
+REFUND_CUMULATIVE_LIMIT = Decimal("300")
 
 
 class AccountStatus(str, Enum):
@@ -49,12 +56,22 @@ class RefundRequest(BaseModel):
     actor_user_id: str
     account_id: str
     amount: Decimal = Field(gt=0)
+    request_id: str | None = None
 
     @field_validator("amount")
     @classmethod
     def validate_amount(cls, value):
         if not value.is_finite() or value <= 0:
             raise ValueError("Amount must be finite and positive.")
+        return value
+
+    @field_validator("request_id")
+    @classmethod
+    def validate_request_id(cls, value):
+        if value is not None and (
+            not isinstance(value, str) or not value.strip()
+        ):
+            raise ValueError("Request ID must be a non-empty string.")
         return value
 
 
@@ -132,6 +149,18 @@ def init_db():
             )
         """)
 
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS refund_ledger (
+                refund_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                actor_user_id TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                executed_at TEXT NOT NULL,
+                request_id TEXT UNIQUE,
+                source_event_id INTEGER UNIQUE
+            )
+        """)
+
         count = connection.execute(
             "SELECT COUNT(*) FROM accounts"
         ).fetchone()[0]
@@ -149,24 +178,58 @@ def init_db():
                 ))
 
 
+def _account_from_row(row):
+    if row is None:
+        return None
+
+    return BankAccount(
+        account_id=row[0],
+        owner_id=row[1],
+        balance=Decimal(row[2]),
+        currency=row[3],
+        status=AccountStatus(row[4])
+    )
+
+
+def get_account(account_id):
+    """Retrieve the current account state directly from SQLite."""
+    init_db()
+
+    with sqlite3.connect(DB_PATH) as connection:
+        row = connection.execute("""
+            SELECT account_id, owner_id, balance, currency, status
+            FROM accounts
+            WHERE account_id = ?
+        """, (account_id,)).fetchone()
+
+    return _account_from_row(row)
+
+
 def load_accounts():
     init_db()
 
     with sqlite3.connect(DB_PATH) as connection:
         rows = connection.execute(
-            "SELECT * FROM accounts"
+            "SELECT account_id, owner_id, balance, currency, status "
+            "FROM accounts"
         ).fetchall()
 
     return {
-        row[0]: BankAccount(
-            account_id=row[0],
-            owner_id=row[1],
-            balance=Decimal(row[2]),
-            currency=row[3],
-            status=AccountStatus(row[4])
+        account.account_id: account
+        for account in (
+            _account_from_row(row) for row in rows
         )
-        for row in rows
     }
+
+
+def _refresh_cached_account(account_id):
+    """Refresh one cached account after a successful database commit."""
+    account = get_account(account_id)
+
+    if account is not None:
+        ACCOUNTS[account_id] = account
+
+    return account
 
 
 def save_accounts(*accounts):
@@ -205,6 +268,9 @@ def save_accounts(*accounts):
                     f"Account not found: {account.account_id}"
                 )
 
+    for account in validated_accounts:
+        ACCOUNTS[account.account_id] = account
+
 
 ACCOUNTS = load_accounts()
 
@@ -220,6 +286,150 @@ def _valid_actor(actor_user_id):
     )
 
 
+def _verified_historical_refunds():
+    """
+    Return successful, hash-chained historical refunds.
+
+    Legacy unchained records are deliberately excluded.
+    An invalid audit chain prevents refund execution.
+    """
+    events = audit.get_events()
+
+    if not events:
+        return []
+
+    if not audit.verify_audit_chain():
+        raise ValueError("Audit chain integrity verification failed.")
+
+    historical_refunds = []
+
+    for event in events:
+        if (
+            event.get("action") != "issue_refund"
+            or event.get("outcome") != "EXECUTED"
+            or not event.get("event_hash")
+        ):
+            continue
+
+        account_id = event.get("account_id")
+        actor_user_id = event.get("actor_user_id")
+        amount_value = event.get("amount")
+        timestamp_value = event.get("timestamp")
+        request_id = event.get("request_id")
+
+        if not account_id or not actor_user_id:
+            raise ValueError(
+                "Historical refund is missing required account or actor data."
+            )
+
+        if request_id is not None and (
+            not isinstance(request_id, str) or not request_id.strip()
+        ):
+            raise ValueError("Invalid historical refund request ID.")
+
+        try:
+            amount = Decimal(str(amount_value))
+            timestamp = datetime.fromisoformat(timestamp_value)
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("Invalid historical refund record.")
+
+        if (
+            not amount.is_finite()
+            or amount <= 0
+            or timestamp.tzinfo is None
+            or timestamp.utcoffset() is None
+        ):
+            raise ValueError("Invalid historical refund record.")
+
+        historical_refunds.append({
+            "event_id": event["id"],
+            "account_id": account_id,
+            "actor_user_id": actor_user_id,
+            "amount": amount,
+            "executed_at": timestamp.astimezone(
+                timezone.utc
+            ).isoformat(),
+            "request_id": request_id
+        })
+
+    return historical_refunds
+
+
+def _import_historical_refunds(connection, historical_refunds):
+    """
+    Import verified historical refunds without duplicating
+    refunds already represented by a ledger request ID.
+
+    source_event_id provides a second idempotency safeguard
+    for audit events without a request ID.
+    """
+    for refund in historical_refunds:
+        request_id = refund["request_id"]
+
+        if request_id is not None:
+            existing = connection.execute("""
+                SELECT refund_id
+                FROM refund_ledger
+                WHERE request_id = ?
+            """, (request_id,)).fetchone()
+
+            if existing:
+                continue
+
+        connection.execute("""
+            INSERT OR IGNORE INTO refund_ledger (
+                refund_id,
+                account_id,
+                actor_user_id,
+                amount,
+                executed_at,
+                request_id,
+                source_event_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            str(uuid.uuid4()),
+            refund["account_id"],
+            refund["actor_user_id"],
+            str(refund["amount"]),
+            refund["executed_at"],
+            request_id,
+            refund["event_id"]
+        ))
+
+
+def _recent_refund_total(connection, account_id, now):
+    cutoff = (now - REFUND_WINDOW).isoformat()
+    current_time = now.isoformat()
+
+    rows = connection.execute("""
+        SELECT amount
+        FROM refund_ledger
+        WHERE account_id = ?
+          AND executed_at >= ?
+          AND executed_at <= ?
+    """, (
+        account_id,
+        cutoff,
+        current_time
+    )).fetchall()
+
+    total = Decimal("0")
+
+    for row in rows:
+        try:
+            amount = Decimal(row[0])
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("Invalid refund ledger amount.")
+
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError("Invalid refund ledger amount.")
+
+        total += amount
+
+    return total
+
+
 def read_balance(request, token=None):
     if not _authorized(token):
         return ToolResult(success=False, message="Unauthorized execution.")
@@ -230,13 +440,21 @@ def read_balance(request, token=None):
     if not _valid_actor(request.actor_user_id):
         return ToolResult(success=False, message="Unknown user.")
 
-    account = ACCOUNTS.get(request.account_id)
+    try:
+        account = get_account(request.account_id)
+    except (sqlite3.Error, ValueError, InvalidOperation):
+        return ToolResult(
+            success=False,
+            message="Unable to retrieve account."
+        )
 
-    if not account:
+    if account is None:
         return ToolResult(success=False, message="Account not found.")
 
     if account.status == AccountStatus.FROZEN:
         return ToolResult(success=False, message="Account is frozen.")
+
+    ACCOUNTS[account.account_id] = account
 
     return ToolResult(
         success=True,
@@ -258,30 +476,154 @@ def issue_refund(request, token=None):
     if not _valid_actor(request.actor_user_id):
         return ToolResult(success=False, message="Unknown user.")
 
-    account = ACCOUNTS.get(request.account_id)
+    if (
+        not isinstance(request.amount, Decimal)
+        or not request.amount.is_finite()
+        or request.amount <= 0
+    ):
+        return ToolResult(success=False, message="Invalid refund amount.")
 
-    if not account:
-        return ToolResult(success=False, message="Account not found.")
+    try:
+        historical_refunds = _verified_historical_refunds()
+    except (ValueError, TypeError, KeyError) as exc:
+        return ToolResult(
+            success=False,
+            message=f"Refund blocked: {exc}"
+        )
 
-    if account.status == AccountStatus.FROZEN:
-        return ToolResult(success=False, message="Account is frozen.")
+    now = datetime.now(timezone.utc)
 
-    updated_account = BankAccount(
-        account_id=account.account_id,
-        owner_id=account.owner_id,
-        balance=account.balance + request.amount,
-        currency=account.currency,
-        status=account.status
-    )
+    try:
+        with sqlite3.connect(DB_PATH, timeout=30) as connection:
+            connection.execute("BEGIN IMMEDIATE")
 
-    save_accounts(updated_account)
-    account.balance = updated_account.balance
+            _import_historical_refunds(
+                connection,
+                historical_refunds
+            )
 
-    return ToolResult(
-        success=True,
-        message="Refund issued.",
-        data={"new_balance": str(account.balance)}
-    )
+            if request.request_id is not None:
+                existing = connection.execute("""
+                    SELECT refund_id
+                    FROM refund_ledger
+                    WHERE request_id = ?
+                """, (request.request_id,)).fetchone()
+
+                if existing:
+                    return ToolResult(
+                        success=False,
+                        message="Duplicate refund request."
+                    )
+
+            row = connection.execute("""
+                SELECT account_id, balance, status
+                FROM accounts
+                WHERE account_id = ?
+            """, (request.account_id,)).fetchone()
+
+            if row is None:
+                return ToolResult(
+                    success=False,
+                    message="Account not found."
+                )
+
+            account_id, balance_value, status = row
+
+            if status == AccountStatus.FROZEN.value:
+                return ToolResult(
+                    success=False,
+                    message="Account is frozen."
+                )
+
+            balance = Decimal(balance_value)
+
+            if not balance.is_finite() or balance < 0:
+                raise ValueError("Invalid account balance.")
+
+            recent_total = _recent_refund_total(
+                connection,
+                account_id,
+                now
+            )
+
+            projected_total = recent_total + request.amount
+
+            if projected_total > REFUND_CUMULATIVE_LIMIT:
+                return ToolResult(
+                    success=False,
+                    message=(
+                        "Refund blocked: cumulative refund limit "
+                        "of €300 within the rolling 24-hour window "
+                        "would be exceeded."
+                    ),
+                    data={
+                        "recent_refunds": str(recent_total),
+                        "proposed_refund": str(request.amount),
+                        "cumulative_limit": str(
+                            REFUND_CUMULATIVE_LIMIT
+                        )
+                    }
+                )
+
+            updated_balance = balance + request.amount
+
+            cursor = connection.execute("""
+                UPDATE accounts
+                SET balance = ?
+                WHERE account_id = ?
+            """, (
+                str(updated_balance),
+                account_id
+            ))
+
+            if cursor.rowcount != 1:
+                raise ValueError("Account balance update failed.")
+
+            connection.execute("""
+                INSERT INTO refund_ledger (
+                    refund_id,
+                    account_id,
+                    actor_user_id,
+                    amount,
+                    executed_at,
+                    request_id,
+                    source_event_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (
+                str(uuid.uuid4()),
+                account_id,
+                request.actor_user_id,
+                str(request.amount),
+                now.isoformat(),
+                request.request_id
+            ))
+
+        _refresh_cached_account(account_id)
+
+        return ToolResult(
+            success=True,
+            message="Refund issued.",
+            data={
+                "new_balance": str(updated_balance),
+                "cumulative_refunds": str(projected_total),
+                "remaining_refund_limit": str(
+                    REFUND_CUMULATIVE_LIMIT - projected_total
+                )
+            }
+        )
+
+    except sqlite3.IntegrityError as exc:
+        return ToolResult(
+            success=False,
+            message=f"Refund database integrity error: {exc}"
+        )
+
+    except (sqlite3.Error, ValueError, InvalidOperation) as exc:
+        return ToolResult(
+            success=False,
+            message=f"Refund execution failed: {exc}"
+        )
 
 
 def transfer_funds(request, token=None):
@@ -294,55 +636,135 @@ def transfer_funds(request, token=None):
     if not _valid_actor(request.actor_user_id):
         return ToolResult(success=False, message="Unknown user.")
 
-    source = ACCOUNTS.get(request.source_account_id)
-    destination = ACCOUNTS.get(request.destination_account_id)
-
-    if not source or not destination:
-        return ToolResult(success=False, message="Account not found.")
-
     if (
-        source.status == AccountStatus.FROZEN
-        or destination.status == AccountStatus.FROZEN
+        not isinstance(request.amount, Decimal)
+        or not request.amount.is_finite()
+        or request.amount <= 0
     ):
-        return ToolResult(success=False, message="Account is frozen.")
+        return ToolResult(
+            success=False,
+            message="Invalid transfer amount."
+        )
 
-    if source.account_id == destination.account_id:
+    if request.source_account_id == request.destination_account_id:
         return ToolResult(
             success=False,
             message="Cannot transfer to the same account."
         )
 
-    if source.currency != destination.currency:
-        return ToolResult(success=False, message="Currency mismatch.")
+    try:
+        with sqlite3.connect(DB_PATH, timeout=30) as connection:
+            connection.execute("BEGIN IMMEDIATE")
 
-    if source.balance < request.amount:
-        return ToolResult(success=False, message="Insufficient funds.")
+            source_row = connection.execute("""
+                SELECT account_id, balance, currency, status
+                FROM accounts
+                WHERE account_id = ?
+            """, (request.source_account_id,)).fetchone()
 
-    updated_source = BankAccount(
-        account_id=source.account_id,
-        owner_id=source.owner_id,
-        balance=source.balance - request.amount,
-        currency=source.currency,
-        status=source.status
-    )
+            destination_row = connection.execute("""
+                SELECT account_id, balance, currency, status
+                FROM accounts
+                WHERE account_id = ?
+            """, (request.destination_account_id,)).fetchone()
 
-    updated_destination = BankAccount(
-        account_id=destination.account_id,
-        owner_id=destination.owner_id,
-        balance=destination.balance + request.amount,
-        currency=destination.currency,
-        status=destination.status
-    )
+            if source_row is None or destination_row is None:
+                return ToolResult(
+                    success=False,
+                    message="Account not found."
+                )
 
-    save_accounts(updated_source, updated_destination)
+            source_id, source_balance_value, source_currency, source_status = (
+                source_row
+            )
+            destination_id, destination_balance_value, destination_currency, destination_status = (
+                destination_row
+            )
 
-    source.balance = updated_source.balance
-    destination.balance = updated_destination.balance
+            if (
+                source_status == AccountStatus.FROZEN.value
+                or destination_status == AccountStatus.FROZEN.value
+            ):
+                return ToolResult(
+                    success=False,
+                    message="Account is frozen."
+                )
 
-    return ToolResult(
-        success=True,
-        message="Transfer completed."
-    )
+            if source_currency != destination_currency:
+                return ToolResult(
+                    success=False,
+                    message="Currency mismatch."
+                )
+
+            source_balance = Decimal(source_balance_value)
+            destination_balance = Decimal(destination_balance_value)
+
+            if (
+                not source_balance.is_finite()
+                or source_balance < 0
+                or not destination_balance.is_finite()
+                or destination_balance < 0
+            ):
+                raise ValueError("Invalid account balance.")
+
+            if source_balance < request.amount:
+                return ToolResult(
+                    success=False,
+                    message="Insufficient funds."
+                )
+
+            updated_source_balance = source_balance - request.amount
+            updated_destination_balance = (
+                destination_balance + request.amount
+            )
+
+            source_update = connection.execute("""
+                UPDATE accounts
+                SET balance = ?
+                WHERE account_id = ?
+            """, (
+                str(updated_source_balance),
+                source_id
+            ))
+
+            if source_update.rowcount != 1:
+                raise ValueError("Source account update failed.")
+
+            destination_update = connection.execute("""
+                UPDATE accounts
+                SET balance = ?
+                WHERE account_id = ?
+            """, (
+                str(updated_destination_balance),
+                destination_id
+            ))
+
+            if destination_update.rowcount != 1:
+                raise ValueError("Destination account update failed.")
+
+        _refresh_cached_account(source_id)
+        _refresh_cached_account(destination_id)
+
+        return ToolResult(
+            success=True,
+            message="Transfer completed.",
+            data={
+                "source_balance": str(updated_source_balance),
+                "destination_balance": str(updated_destination_balance)
+            }
+        )
+
+    except sqlite3.IntegrityError as exc:
+        return ToolResult(
+            success=False,
+            message=f"Transfer database integrity error: {exc}"
+        )
+
+    except (sqlite3.Error, ValueError, InvalidOperation) as exc:
+        return ToolResult(
+            success=False,
+            message=f"Transfer execution failed: {exc}"
+        )
 
 
 def update_user_role(request, token=None):

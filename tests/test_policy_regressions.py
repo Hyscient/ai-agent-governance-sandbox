@@ -1,3 +1,6 @@
+
+import sqlite3
+
 import pytest
 from decimal import Decimal
 
@@ -8,6 +11,9 @@ from src.policies import evaluate_action, Decision
 @pytest.fixture(autouse=True)
 def isolated_audit_db(tmp_path, monkeypatch):
     monkeypatch.setattr(audit, "DB_PATH", tmp_path / "audit.db")
+    monkeypatch.setattr(tools, "DB_PATH", tmp_path / "accounts.db")
+    tools.init_db()
+    tools.ACCOUNTS = tools.load_accounts()
     audit.init_db()
 
 
@@ -175,19 +181,20 @@ def test_transfer_to_same_account_is_denied():
 
 
 def test_transfer_with_currency_mismatch_is_denied():
-    original_currency = tools.ACCOUNTS["ACC-1002"].currency
+    # Change the authoritative SQLite record rather than the cache.
+    with sqlite3.connect(tools.DB_PATH) as connection:
+        connection.execute("""
+            UPDATE accounts
+            SET currency = 'USD'
+            WHERE account_id = 'ACC-1002'
+        """)
 
-    try:
-        tools.ACCOUNTS["ACC-1002"].currency = "USD"
+    result = evaluate_action(
+        "transfer_funds", "USER-001", "ACC-1001",
+        Decimal("200"), "ACC-1002"
+    )
 
-        result = evaluate_action(
-            "transfer_funds", "USER-001", "ACC-1001",
-            Decimal("200"), "ACC-1002"
-        )
-
-        assert result.decision == Decision.DENY
-    finally:
-        tools.ACCOUNTS["ACC-1002"].currency = original_currency
+    assert result.decision == Decision.DENY
 
 
 @pytest.mark.parametrize("amount", [

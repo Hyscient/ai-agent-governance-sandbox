@@ -12,6 +12,11 @@ from src.access import GATEWAY_TOKEN
 @pytest.fixture(autouse=True)
 def reset_accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "DB_PATH", tmp_path / "accounts.db")
+    monkeypatch.setattr(
+        tools.audit,
+        "DB_PATH",
+        tmp_path / "audit.db"
+    )
 
     tools.init_db()
     tools.ACCOUNTS = tools.load_accounts()
@@ -319,7 +324,13 @@ def test_transfer_rejects_same_account():
 
 
 def test_transfer_rejects_currency_mismatch():
-    tools.ACCOUNTS["ACC-1002"].currency = "USD"
+    # Update the authoritative database, not just the in-memory cache.
+    with sqlite3.connect(tools.DB_PATH) as connection:
+        connection.execute("""
+            UPDATE accounts
+            SET currency = 'USD'
+            WHERE account_id = 'ACC-1002'
+        """)
 
     request = tools.TransferRequest(
         actor_user_id="USER-001",
@@ -332,8 +343,10 @@ def test_transfer_rejects_currency_mismatch():
 
     assert not result.success
     assert result.message == "Currency mismatch."
-    assert tools.ACCOUNTS["ACC-1001"].balance == Decimal("2500.00")
-    assert tools.ACCOUNTS["ACC-1002"].balance == Decimal("1200.00")
+
+    accounts = tools.load_accounts()
+    assert accounts["ACC-1001"].balance == Decimal("2500.00")
+    assert accounts["ACC-1002"].balance == Decimal("1200.00")
 
 
 def test_transfer_rejects_insufficient_funds():
@@ -370,8 +383,10 @@ def test_transfer_rolls_back_if_database_update_fails():
         amount=Decimal("200.00")
     )
 
-    with pytest.raises(sqlite3.IntegrityError):
-        tools.transfer_funds(request, GATEWAY_TOKEN)
+    result = tools.transfer_funds(request, GATEWAY_TOKEN)
+
+    assert not result.success
+    assert "Transfer database integrity error" in result.message
 
     accounts = tools.load_accounts()
 
