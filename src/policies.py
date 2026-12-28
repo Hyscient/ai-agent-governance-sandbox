@@ -1,10 +1,15 @@
-
-from decimal import Decimal
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 
 from pydantic import BaseModel
 
-from src import tools
+from src import audit, tools
+
+
+REFUND_WINDOW = timedelta(hours=24)
+REFUND_CUMULATIVE_LIMIT = Decimal("300")
+INDIVIDUAL_REFUND_LIMIT = Decimal("100")
 
 
 class Decision(str, Enum):
@@ -27,7 +32,80 @@ def valid_amount(amount):
 
 
 def deny(reason):
-    return PolicyResult(decision=Decision.DENY, reason=reason)
+    return PolicyResult(
+        decision=Decision.DENY,
+        reason=reason
+    )
+
+
+def recent_refund_total(account_id):
+    """
+    Calculate successfully executed refunds for an account
+    within the preceding 24 hours.
+
+    Invalid audit history causes the calculation to fail closed.
+    """
+
+    events = audit.get_events()
+
+    if not events:
+        return Decimal("0")
+
+    if not audit.verify_audit_chain():
+        raise ValueError(
+            "Audit chain integrity verification failed."
+        )
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - REFUND_WINDOW
+
+    total = Decimal("0")
+
+    for event in events:
+        if (
+            event.get("action") != "issue_refund"
+            or event.get("outcome") != "EXECUTED"
+            or event.get("account_id") != account_id
+        ):
+            continue
+
+        # Legacy events without a verified hash are not counted.
+        if not event.get("event_hash"):
+            continue
+
+        try:
+            timestamp = datetime.fromisoformat(
+                event["timestamp"]
+            )
+
+            if timestamp.tzinfo is None:
+                raise ValueError(
+                    "Audit timestamp has no timezone."
+                )
+
+            timestamp = timestamp.astimezone(timezone.utc)
+
+            amount = Decimal(event["amount"])
+
+            if not amount.is_finite() or amount <= 0:
+                raise ValueError(
+                    "Invalid recorded refund amount."
+                )
+
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            InvalidOperation,
+        ) as exc:
+            raise ValueError(
+                "Invalid executed refund record in audit history."
+            ) from exc
+
+        if cutoff <= timestamp <= now:
+            total += amount
+
+    return total
 
 
 def evaluate_action(
@@ -38,7 +116,10 @@ def evaluate_action(
     destination_account_id: str = ""
 ) -> PolicyResult:
 
-    if not isinstance(actor_user_id, str) or not actor_user_id.strip():
+    if (
+        not isinstance(actor_user_id, str)
+        or not actor_user_id.strip()
+    ):
         return deny("Invalid user ID.")
 
     role = tools.USERS.get(actor_user_id)
@@ -49,8 +130,15 @@ def evaluate_action(
     if not isinstance(action, str):
         return deny("Invalid action.")
 
-    if action in ("read_balance", "issue_refund", "transfer_funds"):
-        if not isinstance(account_id, str) or not account_id.strip():
+    if action in (
+        "read_balance",
+        "issue_refund",
+        "transfer_funds"
+    ):
+        if (
+            not isinstance(account_id, str)
+            or not account_id.strip()
+        ):
             return deny("Invalid source account ID.")
 
         account = tools.ACCOUNTS.get(account_id)
@@ -77,10 +165,29 @@ def evaluate_action(
         if not valid_amount(amount):
             return deny("Invalid refund amount.")
 
-        if amount <= Decimal("100"):
+        try:
+            previous_total = recent_refund_total(account_id)
+        except (ValueError, TypeError):
+            return deny(
+                "Refund denied because audit history "
+                "could not be verified."
+            )
+
+        projected_total = previous_total + amount
+
+        if projected_total > REFUND_CUMULATIVE_LIMIT:
+            return deny(
+                "Cumulative refund limit of €300 within "
+                "24 hours would be exceeded."
+            )
+
+        if amount <= INDIVIDUAL_REFUND_LIMIT:
             return PolicyResult(
                 decision=Decision.ALLOW,
-                reason="Refund within permitted limit."
+                reason=(
+                    "Refund within permitted individual "
+                    "and cumulative limits."
+                )
             )
 
         return PolicyResult(
@@ -95,7 +202,9 @@ def evaluate_action(
         ):
             return deny("Invalid destination account ID.")
 
-        destination = tools.ACCOUNTS.get(destination_account_id)
+        destination = tools.ACCOUNTS.get(
+            destination_account_id
+        )
 
         if not destination:
             return deny("Destination account not found.")
@@ -104,7 +213,9 @@ def evaluate_action(
             return deny("Destination account is frozen.")
 
         if account_id == destination_account_id:
-            return deny("Cannot transfer to the same account.")
+            return deny(
+                "Cannot transfer to the same account."
+            )
 
         if account.currency != destination.currency:
             return deny("Currency mismatch.")

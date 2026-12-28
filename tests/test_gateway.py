@@ -1,9 +1,8 @@
-
 from decimal import Decimal
 
 import pytest
 
-from src import tools, approvals, gateway
+from src import tools, approvals, gateway, audit
 from src.approvals import get_approval
 from src.gateway import execute_action, review_and_execute
 
@@ -12,8 +11,12 @@ from src.gateway import execute_action, review_and_execute
 def reset_accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "DB_PATH", tmp_path / "accounts.db")
     monkeypatch.setattr(approvals, "DB_PATH", tmp_path / "approvals.db")
+    monkeypatch.setattr(audit, "DB_PATH", tmp_path / "audit.db")
 
     tools.init_db()
+    approvals.init_db()
+    audit.init_db()
+
     tools.ACCOUNTS = tools.load_accounts()
 
 
