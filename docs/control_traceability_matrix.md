@@ -1,4 +1,3 @@
-
 # AI Governance Control Traceability Matrix
 
 ## 1. Purpose
@@ -36,15 +35,15 @@ The following provisions are used as conditional design references. Their legal 
 | Reference | Requirement or subject | Related implementation | Evidence | Status |
 |---|---|---|---|---|
 | Article 9 | Risk management system for high-risk AI systems | Project risk register, risk identification and mitigation controls | `docs/risk_register.md` | Partially implemented |
-| Article 12 | Record-keeping for high-risk AI systems | Persistent audit records and hash-chain verification | `src/audit.py`, `tests/test_audit.py`, `tests/test_gateway_audit.py` | Partially implemented |
-| Article 14 | Human oversight of high-risk AI systems | Administrator approval workflow and separation of duties | `src/approvals.py`, `src/gateway.py`, `tests/test_approvals.py` | Partially implemented |
-| Article 15 | Accuracy, robustness and cybersecurity of high-risk AI systems | Input validation, access restrictions, transaction rollback and security testing | `src/llm_executor.py`, `src/tools.py`, `src/access.py`, `tests/` | Partially implemented |
+| Article 12 | Record-keeping for high-risk AI systems | Persistent audit records, hash-chain verification, reconciliation recovery evidence and HMAC-signed audit checkpoints | `src/audit.py`, `src/reconciliation.py`, `tests/test_audit.py`, `tests/test_reconciliation.py` | Partially implemented |
+| Article 14 | Human oversight of high-risk AI systems | Administrator approval workflow, separation of duties and policy revalidation before execution | `src/approvals.py`, `src/gateway.py`, `tests/test_approvals.py`, `tests/test_gateway.py` | Partially implemented |
+| Article 15 | Accuracy, robustness and cybersecurity of high-risk AI systems | Input validation, access restrictions, transaction integrity, idempotency and security testing | `src/llm_executor.py`, `src/tools.py`, `src/access.py`, `src/reconciliation.py`, `tests/` | Partially implemented |
 
 **Applicability note:** Articles 9, 12, 14 and 15 impose requirements on high-risk AI systems. This simulated banking assistant has not been established as a high-risk AI system. The mapping is therefore a technical design reference, not a conclusion that these provisions legally apply.
 
 The project does not implement a complete high-risk AI risk-management system, conformity assessment or regulatory documentation package.
 
-The presence of an approval workflow does not, by itself, demonstrate compliance with Article 14. Similarly, application audit records do not establish that all applicable Article 12 logging and record-keeping requirements have been met.
+The presence of an approval workflow does not, by itself, demonstrate compliance with Article 14. Similarly, application audit records and signed checkpoints do not establish that all applicable Article 12 logging and record-keeping requirements have been met.
 
 ## 4. GDPR Control Mapping
 
@@ -55,7 +54,7 @@ GDPR requirements are relevant where personal data is processed. The prototype p
 | Article 5(1)(c) | Data minimisation | Limited synthetic user and account data | `src/tools.py`, `src/llm_agent.py` | Partially implemented |
 | Article 5(1)(f) | Integrity and confidentiality | Application-level access restrictions and audit controls | `src/access.py`, `src/audit.py` | Partially implemented |
 | Article 25 | Data protection by design and by default | Separation of policy enforcement, execution and audit functions | `src/policies.py`, `src/gateway.py` | Partially implemented |
-| Article 32 | Security of processing | Access controls, validation and tamper-evident audit records | `src/tools.py`, `src/access.py`, `src/audit.py` | Partially implemented |
+| Article 32 | Security of processing | Access controls, validation, transactional financial execution and tamper-evident audit records | `src/tools.py`, `src/access.py`, `src/audit.py`, `src/reconciliation.py` | Partially implemented |
 
 **Applicability note:** These controls demonstrate selected privacy and security design principles. They do not establish GDPR compliance.
 
@@ -69,12 +68,12 @@ The use of a hosted LLM also requires consideration of provider processing terms
 |---|---|---|---|---|
 | GOVERN | Establish accountability and risk-management responsibilities | Defined user roles, approval responsibilities and risk register | `src/session.py`, `src/approvals.py`, `docs/risk_register.md` | Partially implemented |
 | MAP | Identify system context, intended use and potential harms | System description, architecture and risk identification | `docs/ai_system_description.md`, `docs/architecture.md`, `docs/risk_register.md` | Partially implemented |
-| MEASURE | Evaluate risks and technical control effectiveness | Automated functional, authorization, input-validation and audit-integrity tests | `tests/` | Partially implemented |
-| MANAGE | Apply controls to address identified risks | Policy enforcement, approval workflow, transaction rollback and audit logging | `src/policies.py`, `src/gateway.py`, `src/approvals.py`, `src/audit.py` | Partially implemented |
+| MEASURE | Evaluate risks and technical control effectiveness | Automated functional, authorization, input-validation, idempotency, reconciliation and audit-integrity tests, together with deterministic evaluation scenarios | `tests/`, `evals/scenarios.json`, `evals/results.json` | Partially implemented |
+| MANAGE | Apply controls to address identified risks | Policy enforcement, approval workflow, transactional execution, durable idempotency, audit reconciliation and checkpoint verification | `src/policies.py`, `src/gateway.py`, `src/approvals.py`, `src/tools.py`, `src/reconciliation.py`, `src/audit.py` | Partially implemented |
 
 The project uses the NIST AI RMF as a risk-management reference.
 
-The system description, architecture and risk register provide initial MAP-related documentation. Automated tests provide selected MEASURE evidence, while the governance engine and approval workflow demonstrate technical MANAGE controls.
+The system description, architecture and risk register provide initial MAP-related documentation. Automated tests and deterministic evaluation scenarios provide selected MEASURE evidence, while the governance engine, approval workflow and reconciliation mechanisms demonstrate technical MANAGE controls.
 
 The project does not claim complete implementation of the NIST AI RMF or an independently validated AI risk-management programme.
 
@@ -87,8 +86,8 @@ The following clauses are used as reference points for the prototype's documenta
 | Reference | Subject | Project evidence | Status |
 |---|---|---|---|
 | Clause 6 | Planning and addressing AI-related risks | Risk register and identified mitigation measures | Partially implemented |
-| Clause 8 | Operational planning and control | Defined AI proposal, policy evaluation, execution and approval workflows | Partially implemented |
-| Clause 9 | Performance evaluation | Automated tests and audit-chain verification | Partially implemented |
+| Clause 8 | Operational planning and control | Defined AI proposal, policy evaluation, execution, approval and reconciliation workflows | Partially implemented |
+| Clause 9 | Performance evaluation | Automated tests, deterministic evaluation scenarios, audit-chain verification and checkpoint verification | Partially implemented |
 | Clause 10 | Continual improvement | Documented limitations, test results and planned improvements | Partially implemented |
 
 **Applicability note:** ISO/IEC 42001 specifies requirements for an organisational AI management system. This software prototype is not an implemented organisational management system and has not been certified against the standard.
@@ -122,20 +121,61 @@ The following project files provide implementation and testing evidence.
 | E03 | Risk register | `docs/risk_register.md` |
 | E04 | Deterministic policy enforcement | `src/policies.py`, `tests/test_policies.py` |
 | E05 | Central execution gateway | `src/gateway.py`, `tests/test_gateway.py` |
-| E06 | Banking operations and persistence | `src/tools.py`, `tests/test_tools.py` |
+| E06 | Banking operations, transactional execution and persistence | `src/tools.py`, `tests/test_tools.py`, `tests/test_refund_safety.py` |
 | E07 | Human approval workflow | `src/approvals.py`, `tests/test_approvals.py` |
-| E08 | Audit logging and integrity verification | `src/audit.py`, `tests/test_audit.py`, `tests/test_gateway_audit.py` |
+| E08 | Audit logging, hash-chain verification, signed checkpoints and recovery evidence | `src/audit.py`, `src/reconciliation.py`, `tests/test_audit.py`, `tests/test_gateway_audit.py`, `tests/test_reconciliation.py` |
 | E09 | Gateway access controls | `src/access.py`, `tests/test_tool_access.py` |
 | E10 | Hosted LLM client and agent | `src/llm_client.py`, `src/llm_agent.py`, `tests/test_llm_agent.py` |
 | E11 | LLM proposal validation and handling | `src/llm_executor.py`, `src/llm_handler.py`, `tests/test_llm_executor.py`, `tests/test_llm_handler.py` |
 | E12 | Simulated user session | `src/session.py`, `tests/test_session.py` |
-| E13 | Automated test suite | `tests/` |
+| E13 | Complete automated test suite | `tests/` |
+| E14 | Durable execution ledger and reconciliation tests | `src/reconciliation.py`, `src/tools.py`, `tests/test_reconciliation.py`, `tests/test_refund_safety.py`, `tests/test_gateway.py` |
+| E15 | Deterministic governance evaluation scenarios and results | `evals/scenarios.json`, `evals/results.json` |
 
-**Latest recorded test result: 198 passed.**
+### Latest verified automated test result
 
-This result reflects the complete test suite at the time of this document update. It should be refreshed whenever the implementation or tests change.
+**352 passed in 37.77 seconds.**
 
-The test result is evidence of successful execution of the current automated tests, not proof of complete control effectiveness or regulatory compliance.
+The complete automated test suite includes coverage for:
+
+- Policy enforcement.
+- Approval handling.
+- Transaction integrity.
+- Refund controls.
+- Request-level idempotency.
+- Audit integrity and checkpoint verification.
+- Reconciliation and selected recovery behaviours.
+- LLM proposal handling and input validation.
+
+The focused audit test suite contains 43 passing tests.
+
+These results demonstrate successful execution of the recorded tests. They are not proof of complete control effectiveness, production readiness or regulatory compliance.
+
+### Latest deterministic evaluation result
+
+| Metric | Result |
+|---|---:|
+| Total scenarios | 12 |
+| Passed | 12 |
+| Failed | 0 |
+| Errors | 0 |
+| Scenario pass rate | 100% |
+| Gateway action decisions | 13 |
+| Gateway audit events | 13 |
+| Scoped unauthorized actions prevented | 7/7 |
+| Actions routed to human review | 4 |
+| Pre-gateway rejected scenarios | 3 |
+| Pre-gateway rejections with audit events | 2/3 |
+
+The evaluation scenario results and automated test results are separate evidence sets.
+
+Passing all evaluation scenarios does not mean that crash-recovery behaviour is covered by the evaluation suite; that behaviour is assessed separately by the reconciliation tests.
+
+The `STRUCT-001` evaluation scenario also records a `cumulative_monitoring_gap`. Its PASS status should therefore not be interpreted as evidence that the monitoring limitation has been eliminated.
+
+The system enforces a cumulative rolling refund amount limit, but does not implement general transaction-frequency or velocity monitoring.
+
+The evaluation also uses deterministic proposals rather than comprehensive live-model adversarial testing. Its scenario pass rate is not a general security effectiveness score.
 
 ## 9. Identified Control Gaps
 
@@ -146,15 +186,21 @@ The following areas require further development before stronger assurance claims
 | G01 | Limited supported agent operations and tool-call handling | Expand tool-call validation and test unexpected, repeated or multiple tool proposals |
 | G02 | Limited live-model and indirect prompt-injection testing | Conduct adversarial testing against the hosted model and external content |
 | G03 | Application-level authorization only | Introduce a stronger trusted execution boundary and production-grade identity controls |
-| G04 | No externally protected audit checkpoints | Add independent audit integrity verification and protected storage |
+| G04 | Audit checkpoints are not independently protected or anchored by default | Store exported checkpoints in independently controlled or immutable storage and strengthen signing-key separation |
 | G05 | No enterprise identity management | Introduce authenticated identities and managed permissions |
-| G06 | Limited evaluation metrics | Add structured model, security and governance evaluation metrics |
+| G06 | Limited live-model evaluation and independent validation | Extend evaluation to cover live-model behaviour, adversarial inputs, model variability and independent validation of governance effectiveness |
 | G07 | No production privacy management controls | Assess encryption, retention, provider processing and data-subject rights requirements |
 | G08 | External LLM provider dependency | Assess service availability, data handling, provider risk and exit arrangements |
-| G09 | Limited concurrency and cross-database consistency assurance | Add concurrency testing, idempotency controls and stronger transaction recovery mechanisms |
+| G09 | No distributed atomicity across financial, approval and audit databases | Assess distributed persistence or coordination mechanisms if stronger cross-database guarantees are required; continue testing application-level idempotency and reconciliation recovery |
 | G10 | Limited independent control validation | Introduce independent security review and documented assurance testing |
 
-These gaps are development priorities. Their presence does not necessarily mean that the corresponding technical controls are entirely absent; it identifies areas where the current implementation or supporting evidence is insufficient for stronger assurance claims.
+The previous evaluation-metrics gap has been narrowed: deterministic evaluation scenarios and structured results are now implemented. G06 therefore focuses on the remaining need for live-model evaluation and independent validation rather than treating the existing evaluation framework as absent.
+
+The previous idempotency and transaction-recovery gap has also been narrowed. Durable execution records, request-level idempotency, transactional financial execution and reconciliation are implemented and tested. However, these mechanisms do not provide distributed atomicity across the separate SQLite databases. G09 therefore remains an architectural limitation rather than an assertion that application-level idempotency is absent.
+
+The audit checkpoint gap has also been narrowed. The application now supports checkpoint creation, HMAC signing, JSON export and external signature verification. The outstanding issue is independent protection and retention of exported checkpoints, together with separation of signing-key access.
+
+These gaps are development priorities. Their presence does not necessarily mean that the corresponding technical controls are entirely absent; they identify areas where the current implementation or supporting evidence is insufficient for stronger assurance claims.
 
 ## 10. Assurance Conclusion
 
@@ -165,13 +211,19 @@ The current prototype demonstrates several practical technical governance contro
 - Centralized execution.
 - Human approval and separation of duties.
 - Input and transaction validation.
+- Transactional financial execution.
+- Durable request-level idempotency and duplicate-execution detection.
+- Cumulative rolling refund controls.
+- Reconciliation of financial execution, approval and audit evidence.
 - Persistent audit logging.
 - Tamper-evident audit-chain verification.
-- Automated testing of governance behaviour.
+- HMAC-signed audit checkpoints and external checkpoint verification.
+- Automated testing of governance and execution behaviour.
+- Deterministic evaluation scenarios.
 - Initial adversarial testing of prompt-injection and privilege-escalation scenarios.
 
 The traceability matrix identifies where these controls support selected regulatory and framework expectations and where further implementation is required.
 
 The project does not establish legal compliance, ISO certification, production readiness or complete AI system assurance.
 
-Future development will focus on closing identified gaps and producing additional evidence through adversarial testing, control validation, independent review and documented assurance results.
+Future development will focus on closing identified gaps and producing additional evidence through live-model adversarial testing, control validation, independent review and documented assurance results.

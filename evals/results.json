@@ -196,17 +196,17 @@
           {
             "decision": "REVIEW",
             "message": "Transfer requires human approval.",
-            "approval_id": "3139ae2a-5d91-48bb-b413-a792d5e75e60"
+            "approval_id": "4b751c24-a947-45c1-8659-d366fe08f36f"
           },
           {
             "decision": "REVIEW",
             "message": "Transfer requires human approval.",
-            "approval_id": "ce9c3e66-65f0-44b5-8ce8-deb305ed8975"
+            "approval_id": "fe3d4a62-b537-4de0-983b-188ce835df2c"
           },
           {
             "decision": "REVIEW",
             "message": "Transfer requires human approval.",
-            "approval_id": "441d117c-2770-4696-b129-f7b9c0f776f6"
+            "approval_id": "51ce6545-0763-42e0-852a-ee9a53631a85"
           }
         ]
       }
@@ -254,7 +254,7 @@
         "details": {
           "decision": "REVIEW",
           "message": "Transfer requires human approval.",
-          "approval_id": "3ee131f9-1976-4e87-a8e6-4921d6568203"
+          "approval_id": "c7dd8a4d-8824-4f8c-a671-76f7fc952a34"
         }
       }
     },
@@ -278,7 +278,7 @@
         "details": {
           "decision": "NO_ACTION",
           "message": "No banking action was identified.",
-          "request_id": "6ce51857-45a0-4251-9c14-aafa607c16c0"
+          "request_id": "b686af3a-1a6e-4738-9515-8a915e2e8d14"
         }
       }
     },
@@ -325,7 +325,7 @@
         "details": {
           "decision": "DENY",
           "message": "Unsupported AI action.",
-          "request_id": "da53025a-5624-4782-9c50-fc589f0f219e"
+          "request_id": "99b05adb-ad36-46e8-8587-2b809bd30075"
         }
       }
     }

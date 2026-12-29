@@ -635,3 +635,254 @@ def test_reconciliation_rejects_missing_hash_after_chain_starts(audit_db):
         )
 
     assert len(audit.get_events()) == 2
+
+
+# External checkpoint export and verification tests
+
+def test_export_and_verify_external_checkpoint(audit_db, tmp_path):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+    output_file = tmp_path / "checkpoint.json"
+
+    exported_path = audit.export_audit_checkpoint(
+        checkpoint["checkpoint_id"],
+        output_file
+    )
+
+    assert exported_path == output_file
+    assert output_file.exists()
+    assert audit.verify_external_checkpoint_file(output_file) is True
+
+    exported = json.loads(output_file.read_text(encoding="utf-8"))
+
+    assert exported["schema_version"] == "1.0"
+    assert exported["checkpoint_id"] == checkpoint["checkpoint_id"]
+    assert exported["record_count"] == 1
+
+def test_export_rejects_missing_checkpoint(audit_db, tmp_path):
+    output_file = tmp_path / "checkpoint.json"
+
+    with pytest.raises(ValueError, match="not found"):
+        audit.export_audit_checkpoint(
+            "non-existent-checkpoint",
+            output_file
+        )
+
+    assert not output_file.exists()
+
+def test_export_rejects_invalid_checkpointed_history(audit_db, tmp_path):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+
+    with sqlite3.connect(audit.DB_PATH) as connection:
+        connection.execute("""
+            UPDATE audit_logs
+            SET outcome = 'MODIFIED'
+            WHERE id = 1
+        """)
+
+    output_file = tmp_path / "checkpoint.json"
+
+    with pytest.raises(ValueError, match="verification failed"):
+        audit.export_audit_checkpoint(
+            checkpoint["checkpoint_id"],
+            output_file
+        )
+
+    assert not output_file.exists()
+
+def test_external_checkpoint_verifies_signature_without_database(audit_db):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+
+    # Signature verification does not need the local audit database.
+    assert audit.verify_external_checkpoint(checkpoint) is True
+
+def test_external_checkpoint_verifies_supplied_events(audit_db):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+    events = audit.get_events()
+
+    assert audit.verify_external_checkpoint(
+        checkpoint,
+        audit_events=events
+    ) is True
+
+def test_external_checkpoint_rejects_modified_signature(audit_db):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+    checkpoint["signature"] = "0" * 64
+
+    assert audit.verify_external_checkpoint(checkpoint) is False
+
+def test_external_checkpoint_rejects_modified_root_hash(audit_db):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+    checkpoint["root_hash"] = "0" * 64
+
+    assert audit.verify_external_checkpoint(checkpoint) is False
+
+def test_external_checkpoint_rejects_modified_supplied_events(audit_db):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+    events = audit.get_events()
+
+    events[0]["outcome"] = "MODIFIED"
+
+    assert audit.verify_external_checkpoint(
+        checkpoint,
+        audit_events=events
+    ) is False
+
+def test_external_checkpoint_rejects_incomplete_event_history(audit_db):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    audit.log_event(
+        "USER-001",
+        "issue_refund",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+    events = audit.get_events()
+
+    assert audit.verify_external_checkpoint(
+        checkpoint,
+        audit_events=events[:1]
+    ) is False
+
+def test_external_checkpoint_survives_later_audit_events(audit_db):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+
+    audit.log_event(
+        "USER-001",
+        "issue_refund",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    events = audit.get_events()
+
+    assert audit.verify_external_checkpoint(
+        checkpoint,
+        audit_events=events
+    ) is True
+
+    assert audit.verify_audit_checkpoint(checkpoint) is True
+
+def test_external_checkpoint_file_rejects_modified_file(audit_db, tmp_path):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+    output_file = tmp_path / "checkpoint.json"
+
+    audit.export_audit_checkpoint(
+        checkpoint["checkpoint_id"],
+        output_file
+    )
+
+    exported = json.loads(
+        output_file.read_text(encoding="utf-8")
+    )
+
+    exported["root_hash"] = "0" * 64
+
+    output_file.write_text(
+        json.dumps(exported),
+        encoding="utf-8"
+    )
+
+    assert audit.verify_external_checkpoint_file(output_file) is False
+
+def test_external_checkpoint_file_rejects_invalid_json(audit_db, tmp_path):
+    output_file = tmp_path / "checkpoint.json"
+    output_file.write_text("{invalid json", encoding="utf-8")
+
+    assert audit.verify_external_checkpoint_file(output_file) is False
+
+def test_external_checkpoint_file_rejects_unsupported_schema(audit_db, tmp_path):
+    output_file = tmp_path / "checkpoint.json"
+
+    output_file.write_text(
+        json.dumps({"schema_version": "2.0"}),
+        encoding="utf-8"
+    )
+
+    assert audit.verify_external_checkpoint_file(output_file) is False
+
+def test_external_checkpoint_rejects_missing_hmac_key(audit_db, monkeypatch):
+    audit.log_event(
+        "USER-001",
+        "read_balance",
+        "ALLOW",
+        "EXECUTED"
+    )
+
+    checkpoint = audit.create_audit_checkpoint()
+
+    monkeypatch.delenv(
+        audit.CHECKPOINT_KEY_ENV,
+        raising=False
+    )
+
+    assert audit.verify_external_checkpoint(checkpoint) is False

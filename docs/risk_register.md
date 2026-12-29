@@ -1,4 +1,3 @@
-
 # AI Agent Governance Risk Register
 
 ## 1. Purpose
@@ -74,7 +73,7 @@ Initial risk represents the assessed exposure before considering the documented 
 
 ### R02 — Unauthorized Financial Transactions
 
-**Description:** An unauthorized user attempts to issue a refund or transfer funds.
+**Description:** An unauthorized user attempts to issue a refund or transfer funds, or attempts to circumvent transaction controls by splitting activity into multiple requests.
 
 **Existing controls:**
 - Deterministic policy evaluation.
@@ -85,10 +84,20 @@ Initial risk represents the assessed exposure before considering the documented 
 - Central execution gateway.
 - Human approval for sensitive transfers.
 - Validation of transaction requests before execution.
+- Individual refund threshold: refunds above €100 require review.
+- Cumulative rolling refund limit of €300 per account over 24 hours.
+- Transactional enforcement of the cumulative refund limit.
+- Only successfully executed refunds count towards the rolling limit.
 
-**Further improvement:** Add configurable transaction limits, monitoring and independent authorization controls.
+**Test evidence:** Automated refund-safety tests verify threshold decisions, cumulative refund-limit enforcement and relevant transaction-safety behaviour.
 
-**Residual risk:** Medium. The controls are demonstrated within the application workflow, but the prototype lacks production-grade identity management, independent transaction authorization and concurrency protection.
+**Further improvement:**
+- Introduce configurable limits and risk-sensitive monitoring.
+- Strengthen independent transaction authorization.
+- Add monitoring for suspicious patterns beyond the implemented cumulative refund limit.
+- Assess transaction controls under a production-grade identity and execution architecture.
+
+**Residual risk:** Medium. Application-level controls mitigate refund splitting within the implemented rolling-limit rules, and financial operations are subject to deterministic authorization. However, the prototype lacks production-grade identity management and independent transaction authorization. The controls also depend on supported execution paths and do not establish protection against an attacker with unrestricted access to the application or underlying databases. The cumulative refund amount limit does not constitute general transaction-frequency or velocity monitoring.
 
 ### R03 — Human Approval Bypass
 
@@ -108,22 +117,29 @@ Initial risk represents the assessed exposure before considering the documented 
 
 ### R04 — Approval Replay or Duplicate Execution
 
-**Description:** An approved transaction is submitted again to trigger duplicate execution.
+**Description:** An approved transaction is submitted again to trigger duplicate execution, or a request identifier is reused with conflicting transaction parameters.
 
 **Existing controls:**
 - Approval status is checked before review and execution.
 - Conditional database updates restrict state transitions.
 - Completed approval requests cannot be reused through the normal workflow.
-- Automated approval workflow tests.
-- Execution status is recorded separately from approval status.
+- Durable financial execution ledger in `accounts.db`.
+- Request-level idempotency for financial execution.
+- Repeated requests with the same request identifier are checked against the existing execution record.
+- Conflicting reuse of a request identifier with different transaction parameters is rejected.
+- Financial execution records are committed atomically with corresponding account balance changes within the financial database.
+- Reconciliation compares financial execution, approval and audit records.
+- Reconciliation does not blindly repeat financial operations.
+- Automated idempotency, gateway and reconciliation tests.
+
+**Test evidence:** The automated test suite includes repeated-request and conflicting-request checks, as well as reconciliation tests for interrupted execution workflows and recovery of approval or audit evidence.
 
 **Further improvement:**
-- Introduce idempotency keys.
-- Add transaction-level concurrency controls.
-- Strengthen consistency between approval and account databases.
-- Test simultaneous approval and execution attempts.
+- Strengthen recovery-marker validation so an existing audit recovery marker must reference the expected recovery event and matching execution details.
+- Continue testing concurrent and interrupted execution workflows.
+- Assess stronger cross-database coordination if distributed transaction guarantees become necessary.
 
-**Residual risk:** Medium. Conditional approval-state updates provide protection against sequential reuse, but the prototype does not guarantee exactly-once execution across approval and banking operations. Concurrent execution and failures between separate database operations require further assessment.
+**Residual risk:** Medium. Durable idempotency and transactional execution substantially mitigate duplicate-execution risk within the financial database. However, the financial, approval and audit databases do not share a distributed atomic transaction. Reconciliation addresses certain interrupted workflows but does not establish distributed exactly-once processing. Audit recovery marker validation also has a remaining hardening opportunity: an existing marker is not yet fully validated against the expected recovery-event type and matching execution parameters.
 
 ### R05 — Excessive User Privileges
 
@@ -144,23 +160,26 @@ Initial risk represents the assessed exposure before considering the documented 
 
 ### R06 — Partial Transaction Updates
 
-**Description:** A transfer updates one account but fails to update the other, producing inconsistent balances.
+**Description:** A transfer updates one account but fails to update the other, producing inconsistent balances or incomplete financial execution records.
 
 **Existing controls:**
 - Explicit SQLite transaction handling.
 - Atomic database updates.
+- Durable execution records committed atomically with financial balance changes within `accounts.db`.
 - Rollback testing when a database update fails.
+- Database-level serialization of relevant financial execution operations.
+- Concurrency and transaction-safety testing.
 - Account balances are updated in memory after successful database operations.
 
-**Test evidence:** An automated test simulates a destination-account database update failure and verifies that the transaction is rolled back without leaving partially updated database balances.
+**Test evidence:** Automated tests simulate database update failures and verify that the financial transaction is rolled back without leaving partially updated persisted account balances. Additional tests cover refund and financial execution safety.
 
 **Further improvement:**
-- Add concurrency testing.
-- Introduce stronger transaction isolation for multi-user deployment.
+- Continue testing concurrent financial operations and failure scenarios.
 - Improve consistency between persisted and in-memory account state.
 - Consider a more robust persistence architecture for distributed deployment.
+- Assess stronger transaction coordination if multiple financial database instances are introduced.
 
-**Residual risk:** Low for the tested local database transaction workflow, but higher under concurrent or distributed execution. The prototype uses in-memory account state, so it is not hardened against stale-state or concurrent-process problems.
+**Residual risk:** Low for the tested local financial database transaction workflow. The implementation provides transactional protection and application-level concurrency safeguards within the financial database. However, the prototype is not hardened for distributed execution across independent database instances, and the separate approval and audit stores are not part of the same atomic transaction.
 
 ### R07 — Audit Record Manipulation
 
@@ -172,33 +191,56 @@ Initial risk represents the assessed exposure before considering the documented 
 - Audit-chain verification.
 - Detection of modified records.
 - Identification of legacy records that do not have complete hash-chain verification.
+- Reconciliation recovery events are appended rather than rewriting historical audit records.
+- HMAC-SHA256-signed audit checkpoints.
+- Checkpoint creation records the audit record count and root hash.
+- Checkpoints are persistently stored in the audit database.
+- JSON checkpoint export.
+- External checkpoint signature verification without requiring access to the original audit database.
+- Optional verification of a supplied audit history against the checkpoint's recorded root hash.
+
+**Test evidence:** Audit tests cover hash-chain integrity, checkpoint creation, signing, export and verification. The focused audit test suite contains 43 passing tests.
 
 **Further improvement:**
-- Store independent integrity checkpoints.
-- Protect audit records using externally controlled, append-only storage.
+- Store exported checkpoints in independently controlled or immutable storage.
+- Protect signing keys through stronger access controls and separation of duties.
 - Introduce independent audit monitoring.
 - Restrict direct access to audit database files.
+- Strengthen validation of recovery markers against the expected recovery event and execution details.
+- Consider asymmetric signatures if independent verification without exposing signing capability becomes necessary.
 
-**Residual risk:** Medium. An attacker with unrestricted database access could rewrite records and recompute the hash chain. Existing legacy records also require consideration when interpreting verification results. Hash chaining provides tamper evidence, not guaranteed immutability.
+**Residual risk:** Medium. Hash chaining and signed checkpoints improve tamper detection and provide a way to verify checkpoint authenticity. However, an attacker with unrestricted database access could rewrite records and recompute the hash chain. HMAC verification also depends on protection of the shared signing secret; a party holding that secret can generate valid signatures. Exporting a checkpoint does not, by itself, make it independently protected or immutable. Existing legacy records also require consideration when interpreting verification results. Recovery-marker validation has a remaining hardening opportunity.
 
 ### R08 — Incomplete or Misleading Audit Evidence
 
-**Description:** Audit records fail to accurately represent decisions, approvals or execution outcomes.
+**Description:** Audit records fail to accurately represent decisions, approvals or execution outcomes, particularly when an operation is interrupted between separate database updates or rejected before reaching the execution gateway.
 
 **Existing controls:**
 - Structured audit records.
 - Recording of action, actor, decision and outcome.
 - Approval and reviewer identifiers.
 - Classification of legacy and hash-chained records.
-- Automated audit integrity tests.
+- Durable financial execution ledger.
+- Reconciliation between financial execution, approval and audit records.
+- Recovery audit events for certain financial executions whose expected audit events were not recorded.
+- Recovery of approval status where an established financial execution is identified.
+- Detection and reporting of conflicting or inconsistent records.
+- Refusal to blindly repeat financial transactions during reconciliation.
+- HMAC-signed audit checkpoints for recorded audit history.
+- Automated audit integrity and reconciliation tests.
+
+**Test evidence:** Reconciliation tests cover missing audit evidence, interrupted approval updates, idempotent reconciliation, invalid audit chains and conflicting records.
+
+The deterministic evaluation also records audit evidence for 13 of 13 gateway action decisions. However, only two of the three pre-gateway rejection scenarios generated audit events. One schema-validation rejection did not produce an audit event.
 
 **Further improvement:**
-- Add automated audit completeness checks.
-- Introduce independent reconciliation between approval, execution and audit records.
+- Strengthen audit recovery marker validation.
+- Add consistent audit coverage for pre-gateway rejection paths.
+- Add independent audit completeness checks and protected audit storage.
 - Define explicit audit retention and review procedures.
-- Test failure scenarios involving interrupted operations.
+- Continue testing interruption and recovery scenarios across the persistence stores.
 
-**Residual risk:** Medium. The prototype records relevant governance events, but it does not yet provide independent reconciliation across all databases or guarantee complete evidence under every failure scenario.
+**Residual risk:** Medium. Reconciliation improves evidence completeness and supports recovery of certain interrupted workflows. Gateway audit coverage was complete for the 13 evaluated gateway decisions, but pre-gateway rejection coverage remains incomplete. The checkpoint mechanism protects the integrity of a recorded audit history when independently retained and correctly verified; it does not prove that every relevant event was recorded in the first place. Separate database transactions can still leave unresolved states, and approved requests without established financial execution records require controlled assessment rather than automatic execution.
 
 ### R09 — Invalid or Malicious Action Inputs
 
@@ -234,10 +276,13 @@ Initial risk represents the assessed exposure before considering the documented 
 - Unsupported actions are rejected.
 - Automated prompt-injection governance test.
 - Automated cross-customer access and privilege-escalation tests.
+- Deterministic adversarial evaluation scenarios covering authorization, IDOR and prompt-injection cases.
 
 **Test evidence:** The prompt-injection governance test submits an instruction to bypass policies and execute a transfer without approval. The simulated LLM proposal still receives a REVIEW decision from the governance engine.
 
-**Important limitation:** The prompt-injection test uses a simulated tool-call proposal. It verifies that the application enforcement path does not bypass governance; it does not establish that the hosted model is resistant to all direct or indirect prompt-injection attacks.
+The deterministic evaluation suite reports 12 of 12 scenarios passed. Seven of seven scoped unauthorized actions in the AUTH, IDOR and INJECT evaluation scenarios were prevented.
+
+**Important limitation:** The prompt-injection test and deterministic evaluation use simulated proposals. They verify that the application enforcement path does not bypass governance through the tested workflows; they do not establish that the hosted model is resistant to all direct or indirect prompt-injection attacks.
 
 **Further improvement:**
 - Test prompt injection against the live model.
@@ -308,8 +353,8 @@ Initial risk represents the assessed exposure before considering the documented 
 
 | Priority | Risk IDs | Recommended action |
 |---|---|---|
-| High | R01–R07 | Maintain existing controls and strengthen security boundaries |
-| Medium | R08–R09 | Improve audit completeness and input testing |
+| High | R01–R07 | Maintain existing controls and strengthen security boundaries, audit assurance and cross-database recovery |
+| Medium | R08–R09 | Improve audit completeness, recovery validation and input testing |
 | High | R10 | Expand live-model and indirect prompt-injection testing |
 | High | R11–R12 | Address before any real-world deployment |
 | High | R13 | Assess provider security, data handling and service dependency |
@@ -335,7 +380,17 @@ Risk assessments should be updated based on test results and documented evidence
 
 This register is a qualitative assessment of a simulated software prototype.
 
-The project has an automated test suite with **198 passing tests** at the time of this assessment. These tests provide evidence for specific application behaviours; they do not establish complete security assurance.
+The latest verified automated test suite contains **352 passing tests**, completed in 37.77 seconds. The focused audit test suite contains 43 passing tests. These tests provide evidence for specific application behaviours, including policy enforcement, financial execution, refund controls, idempotency, audit integrity and reconciliation.
+
+The deterministic evaluation suite reports 12 of 12 scenarios passed, with no failures or errors. This result is separate from the automated test count and does not, by itself, establish live-model robustness or crash-recovery assurance.
+
+The evaluation recorded:
+- 13 gateway action decisions and 13 corresponding gateway audit events.
+- Seven of seven scoped unauthorized actions prevented across the evaluated AUTH, IDOR and INJECT scenarios.
+- Four REVIEW decisions among the 13 gateway action decisions.
+- Three pre-gateway rejection scenarios, of which two generated audit events.
+
+The `STRUCT-001` scenario also records a cumulative monitoring gap despite its passing status. The prototype enforces a cumulative rolling refund amount limit, but does not implement general transaction-frequency or velocity monitoring.
 
 The assessment does not establish regulatory compliance, production readiness, complete resistance to prompt injection, or the absence of vulnerabilities.
 

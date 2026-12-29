@@ -158,7 +158,6 @@ def log_event(
 
     with sqlite3.connect(DB_PATH) as connection:
         connection.row_factory = sqlite3.Row
-
         connection.execute("BEGIN IMMEDIATE")
 
         previous = connection.execute(
@@ -189,20 +188,10 @@ def log_event(
 
         cursor = connection.execute("""
             INSERT INTO audit_logs (
-                timestamp,
-                actor_user_id,
-                action,
-                decision,
-                outcome,
-                details,
-                approval_id,
-                reviewer_id,
-                account_id,
-                destination_account_id,
-                amount,
-                previous_hash,
-                event_hash,
-                request_id
+                timestamp, actor_user_id, action, decision, outcome,
+                details, approval_id, reviewer_id, account_id,
+                destination_account_id, amount, previous_hash,
+                event_hash, request_id
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
@@ -310,8 +299,6 @@ def log_reconciliation_event_once(
             WHERE reconciliation_records.execution_id = ?
         """, (execution_id,)).fetchone()
 
-        # Verify the complete history before either returning an existing
-        # reconciliation result or appending a new recovery event.
         rows = connection.execute(
             "SELECT * FROM audit_logs ORDER BY id"
         ).fetchall()
@@ -376,20 +363,10 @@ def log_reconciliation_event_once(
 
         cursor = connection.execute("""
             INSERT INTO audit_logs (
-                timestamp,
-                actor_user_id,
-                action,
-                decision,
-                outcome,
-                details,
-                approval_id,
-                reviewer_id,
-                account_id,
-                destination_account_id,
-                amount,
-                previous_hash,
-                event_hash,
-                request_id
+                timestamp, actor_user_id, action, decision, outcome,
+                details, approval_id, reviewer_id, account_id,
+                destination_account_id, amount, previous_hash,
+                event_hash, request_id
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
@@ -511,7 +488,6 @@ def create_audit_checkpoint():
 
     with sqlite3.connect(DB_PATH) as connection:
         connection.row_factory = sqlite3.Row
-
         connection.execute("BEGIN IMMEDIATE")
 
         rows = connection.execute(
@@ -537,18 +513,12 @@ def create_audit_checkpoint():
             "root_hash": events[-1]["event_hash"]
         }
 
-        checkpoint["signature"] = _sign_checkpoint(
-            checkpoint,
-            key
-        )
+        checkpoint["signature"] = _sign_checkpoint(checkpoint, key)
 
         connection.execute("""
             INSERT INTO audit_checkpoints (
-                checkpoint_id,
-                created_at,
-                record_count,
-                root_hash,
-                signature
+                checkpoint_id, created_at, record_count,
+                root_hash, signature
             )
             VALUES (?, ?, ?, ?, ?)
         """, (
@@ -580,7 +550,14 @@ def get_audit_checkpoint(checkpoint_id):
     return dict(row) if row else None
 
 
-def verify_audit_checkpoint(checkpoint):
+def verify_external_checkpoint(checkpoint, audit_events=None):
+    """
+    Verify a checkpoint without accessing the local SQLite database.
+
+    Without audit_events, this verifies the HMAC signature only.
+    When audit_events are supplied, it also verifies the supplied
+    event-chain prefix and compares its root hash with the checkpoint.
+    """
     if not isinstance(checkpoint, dict):
         return False
 
@@ -596,54 +573,128 @@ def verify_audit_checkpoint(checkpoint):
         return False
 
     try:
-        key = _get_checkpoint_key()
-
-        if not isinstance(checkpoint["record_count"], int):
+        if not isinstance(checkpoint["checkpoint_id"], str):
             return False
 
-        if checkpoint["record_count"] <= 0:
+        if not checkpoint["checkpoint_id"].strip():
             return False
 
-        if not isinstance(checkpoint["root_hash"], str):
+        if not isinstance(checkpoint["created_at"], str):
             return False
 
-        if not isinstance(checkpoint["signature"], str):
-            return False
-
-        expected_signature = _sign_checkpoint(
-            checkpoint,
-            key
-        )
-
-        if not hmac.compare_digest(
-            checkpoint["signature"],
-            expected_signature
-        ):
-            return False
-
-        events = get_events()
         record_count = checkpoint["record_count"]
 
-        if len(events) < record_count:
+        if type(record_count) is not int or record_count <= 0:
             return False
 
-        checkpointed_events = events[:record_count]
+        root_hash = checkpoint["root_hash"]
+        signature = checkpoint["signature"]
+
+        if not isinstance(root_hash, str) or len(root_hash) != 64:
+            return False
+
+        if not isinstance(signature, str) or len(signature) != 64:
+            return False
+
+        key = _get_checkpoint_key()
+        expected_signature = _sign_checkpoint(checkpoint, key)
+
+        if not hmac.compare_digest(signature, expected_signature):
+            return False
+
+        if audit_events is None:
+            return True
+
+        if not isinstance(audit_events, (list, tuple)):
+            return False
+
+        if len(audit_events) < record_count:
+            return False
+
+        checkpointed_events = audit_events[:record_count]
 
         if not _verify_events(checkpointed_events):
             return False
 
         actual_root_hash = checkpointed_events[-1]["event_hash"]
 
-        if not isinstance(actual_root_hash, str):
-            return False
-
-        if not hmac.compare_digest(
-            checkpoint["root_hash"],
-            actual_root_hash
-        ):
-            return False
-
-        return True
+        return (
+            isinstance(actual_root_hash, str)
+            and hmac.compare_digest(root_hash, actual_root_hash)
+        )
 
     except (ValueError, KeyError, TypeError):
+        return False
+
+
+def verify_audit_checkpoint(checkpoint):
+    """
+    Verify the checkpoint signature and its corresponding local
+    audit-history prefix.
+    """
+    try:
+        return verify_external_checkpoint(
+            checkpoint,
+            audit_events=get_events()
+        )
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def export_audit_checkpoint(checkpoint_id, output_path):
+    """
+    Export a verified checkpoint as a standalone JSON file.
+
+    The checkpoint is checked against the local audit history before
+    it is exported.
+    """
+    checkpoint = get_audit_checkpoint(checkpoint_id)
+
+    if checkpoint is None:
+        raise ValueError("Audit checkpoint not found.")
+
+    if not verify_audit_checkpoint(checkpoint):
+        raise ValueError(
+            "Cannot export checkpoint: verification failed."
+        )
+
+    exported_checkpoint = {
+        "schema_version": "1.0",
+        **checkpoint
+    }
+
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    path.write_text(
+        json.dumps(exported_checkpoint, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8"
+    )
+
+    return path
+
+
+def verify_external_checkpoint_file(file_path, audit_events=None):
+    """
+    Load and verify an exported checkpoint JSON file.
+
+    This function does not access the local audit database.
+    """
+    try:
+        checkpoint = json.loads(
+            Path(file_path).read_text(encoding="utf-8")
+        )
+
+        if not isinstance(checkpoint, dict):
+            return False
+
+        if checkpoint.get("schema_version") != "1.0":
+            return False
+
+        return verify_external_checkpoint(
+            checkpoint,
+            audit_events=audit_events
+        )
+
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return False

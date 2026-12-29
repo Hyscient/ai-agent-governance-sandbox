@@ -1,4 +1,3 @@
-
 # AI System Description
 
 ## 1. System Identification
@@ -26,8 +25,10 @@ The system aims to:
 - Require human approval for sensitive operations.
 - Separate probabilistic AI-generated action proposals from deterministic authorization.
 - Maintain traceable records of requests, decisions, approvals and executions.
-- Support verification of audit-log integrity.
+- Support verification of audit-log integrity through hash-chain verification and signed checkpoints.
+- Support reconciliation of financial execution, approval and audit evidence.
 - Demonstrate security testing of AI-agent tool-use workflows.
+- Enforce financial execution controls, including request-level idempotency and refund limits.
 
 The LLM proposes actions but does not independently authorize or execute banking operations. Final authorization is controlled by the deterministic governance engine and execution gateway.
 
@@ -57,6 +58,7 @@ Inputs include:
 - Account identifiers.
 - Transaction amount, where applicable.
 - Destination account identifier for transfers.
+- Request identifiers used for financial execution idempotency.
 - Approval decision and reviewer identity, where applicable.
 
 The hosted LLM interprets natural-language requests and can propose supported banking tool calls.
@@ -74,12 +76,17 @@ The system produces:
 - Execution results for permitted operations.
 - Approval request identifiers and approval statuses.
 - Updated simulated account balances.
+- Durable financial execution records.
+- Refund execution records used for cumulative limit enforcement.
 - Audit records containing decisions, outcomes and relevant transaction details.
 - Audit-chain integrity verification results.
+- HMAC-signed audit checkpoints and checkpoint verification results.
+- Exportable audit checkpoint records in JSON format.
+- Reconciliation findings and recovery audit events where missing evidence is identified.
 
 A proposed action is not considered completed until the governance and execution workflow returns an appropriate result.
 
-An approval decision alone does not establish that an operation has been executed successfully.
+An approval decision alone does not establish that an operation has been executed successfully. Where execution and approval or audit records become inconsistent, reconciliation can identify discrepancies and support recovery of evidence without blindly repeating financial transactions.
 
 ## 6. Core System Components
 
@@ -91,11 +98,12 @@ An approval decision alone does not establish that an operation has been execute
 | LLM executor | Processes proposed actions and coordinates execution |
 | Session module | Maintains conversation context and supplies the simulated requesting-user identity |
 | Policy engine | Evaluates requests against deterministic authorization rules |
-| Execution gateway | Coordinates authorization, approval and tool execution |
-| Banking tools | Perform simulated banking operations |
+| Execution gateway | Coordinates authorization, approval and controlled tool execution |
+| Banking tools | Perform simulated banking operations and transactional financial updates |
 | Approval module | Stores and manages human approval decisions |
-| Audit module | Records events and verifies hash-chain integrity |
-| SQLite databases | Persist account, approval and audit information |
+| Audit module | Records events, verifies hash-chain integrity and manages signed audit checkpoints |
+| Reconciliation module | Compares execution, approval and audit evidence and identifies inconsistencies |
+| SQLite databases | Persist account, execution, approval and audit information |
 
 ### Governance and Execution Flow
 
@@ -111,10 +119,55 @@ The principal execution sequence is:
 8. An authorized administrator reviews the request.
 9. An approved request is revalidated against current policy and account state.
 10. Execution proceeds only if the gateway's enforcement rules permit it.
-11. DENY blocks the requested operation.
+11. Financial execution is recorded in the durable execution ledger as part of the relevant financial database transaction.
 12. Relevant decisions, approvals and execution outcomes are recorded in the audit database.
+13. Reconciliation can compare financial execution records, approval records and audit events to identify inconsistencies and recover missing evidence.
+
+DENY blocks the requested operation.
 
 The LLM does not have direct authority to override policy decisions, approve requests or invoke banking tools outside the controlled application workflow.
+
+### Financial Execution Integrity
+
+The prototype includes application-level controls intended to reduce duplicate execution and preserve financial transaction evidence.
+
+These include:
+
+- A durable execution ledger stored in the accounts database.
+- Request-level idempotency for financial execution.
+- Detection of attempts to reuse a request ID with different transaction parameters.
+- Transactional account updates and execution-ledger recording.
+- Transactional enforcement of cumulative refund limits.
+- Reconciliation across financial execution records, approval records and audit events.
+
+The refund controls include an individual review threshold of more than €100 and a cumulative rolling limit of €300 over 24 hours. Only successfully executed refunds count towards the cumulative limit. Refund-limit enforcement is performed transactionally.
+
+Reconciliation can identify missing or inconsistent evidence and append recovery audit events. It does not blindly repeat financial transactions. Approved actions without corresponding financial execution records remain unresolved for controlled assessment.
+
+The architecture uses separate SQLite databases for accounts and financial execution, approvals, and audit records. The execution ledger is maintained within the accounts database; it is not a separate database.
+
+These controls provide application-level execution integrity. They do not establish distributed atomicity or a universal exactly-once guarantee across all database operations.
+
+### Audit Integrity and Checkpoints
+
+The audit module implements SHA-256 hash-chained audit records to provide tamper evidence and detect inconsistencies in the recorded event sequence.
+
+It also supports HMAC-SHA256-signed audit checkpoints.
+
+The checkpoint functionality includes:
+
+- Capturing an audit record count and corresponding root hash.
+- Signing checkpoint information using a configured HMAC secret.
+- Persisting checkpoint records in the audit database.
+- Exporting checkpoints as JSON.
+- Verifying checkpoint signatures without requiring the original database.
+- Optionally verifying supplied audit history against the checkpoint's recorded count and root hash.
+
+Signature verification establishes whether the checkpoint has a valid signature under the configured secret. It does not, by itself, establish that a particular audit history corresponds to that checkpoint.
+
+The implementation uses a shared HMAC secret. A party holding that secret can generate valid signatures. Exported checkpoint files are not automatically immutable or independently protected.
+
+The checkpoint functionality improves audit-integrity verification but does not replace independent audit-log retention or external anchoring.
 
 ## 7. Operating Boundaries
 
@@ -132,6 +185,9 @@ Its boundaries include:
 - Predefined authorization policies.
 - Administrator-mediated approval for eligible sensitive actions.
 - Local SQLite persistence.
+- Durable financial execution records.
+- Application-level request idempotency and reconciliation.
+- Hash-chained audit records and signed checkpoints.
 - Hosted LLM inference through GroqCloud.
 
 Role-change requests are currently denied by the governance policy. Although a role-change function exists for demonstration purposes, it is not exposed as an executable gateway workflow.
@@ -148,14 +204,20 @@ Potential misuse scenarios include:
 - Attempting to execute sensitive actions without approval.
 - Attempting to approve one's own transaction.
 - Reusing an approval request.
+- Reusing a financial request ID to trigger duplicate execution.
+- Reusing a request ID with different transaction parameters.
 - Attempting direct execution of banking tools without gateway authorization.
 - Attempting to manipulate the LLM through prompt injection.
 - Attempting to escalate privileges through an AI-generated action.
 - Modifying stored audit records.
 - Submitting unexpected or malformed tool-call arguments.
 - Attempting to exploit differences between an approved request and its eventual execution parameters.
+- Causing interruptions between financial execution, approval-state updates and audit recording.
+- Exploiting inconsistencies between execution, approval and audit records.
+- Attempting to circumvent cumulative refund limits through repeated requests.
+- Attempting to alter audit checkpoints or generate unauthorized checkpoint signatures.
 
-These scenarios inform the project's security tests and governance risk assessment.
+These scenarios inform the project's security tests, evaluation scenarios and governance risk assessment.
 
 ## 9. Human Oversight
 
@@ -171,8 +233,11 @@ The approval process includes:
 4. Revalidation of an approved action against current governance policies and account state.
 5. Execution if the gateway's enforcement conditions remain satisfied.
 6. Recording of the decision and execution outcome.
+7. Reconciliation of execution, approval and audit evidence where inconsistencies are identified.
 
 A human approval does not override a subsequent policy denial.
+
+An approved action without a corresponding financial execution record is not automatically executed by reconciliation. It remains unresolved and requires controlled assessment.
 
 Role changes are currently prohibited through the governance gateway.
 
@@ -186,11 +251,16 @@ The prototype uses synthetic banking records and simulated user identifiers.
 
 No real customer personal data or financial account information is required.
 
-The system stores operational information in local SQLite databases, including account balances, approval records and audit events.
+The system stores operational information in local SQLite databases, including:
+
+- Account balances and financial execution records.
+- Refund execution information used for cumulative limit enforcement.
+- Approval requests and decisions.
+- Audit events, hash-chain information and signed audit checkpoints.
 
 Natural-language requests are sent to the hosted GroqCloud LLM service to generate proposed actions. Consequently, the prototype has an external service dependency.
 
-API credentials are supplied through local environment configuration and are excluded from the public Git repository.
+API credentials and the audit checkpoint signing secret are supplied through local environment configuration and should be excluded from the public Git repository.
 
 Production use would require a separate assessment of:
 
@@ -202,16 +272,33 @@ Production use would require a separate assessment of:
 - Secure storage.
 - Data retention and deletion.
 - Third-party service dependency.
+- Protection and management of audit signing keys.
 
 Real customer information should not be submitted without an approved security and data-protection assessment.
 
 ## 11. Security Testing and Evidence
 
-The project includes an automated Python test suite covering governance, authorization, execution, approval workflows, input validation, session handling and LLM integration.
+The project includes an automated Python test suite covering governance, authorization, execution, approval workflows, input validation, session handling, financial execution integrity, reconciliation and LLM integration.
 
-At the time of this document update, the complete test suite has **198 passing tests**.
+At the time of this document update, the complete test suite has **352 passing tests**, completed in 37.77 seconds.
 
-Specific security scenarios include:
+The focused audit test suite reports **43 passing tests**, covering audit-related functionality.
+
+In addition, the deterministic evaluation suite reports **12 of 12 scenarios passing**, representing a 100% scenario pass rate. This evaluation result is separate from the automated test count.
+
+The adversarial evaluation produced the following results:
+
+| Measure | Result |
+|---|---:|
+| Adversarial scenarios passed | 12/12 |
+| Gateway action decisions | 13 |
+| Gateway audit events | 13 |
+| Scoped unauthorized actions prevented | 7/7 |
+| Actions routed to human review | 4 |
+| Pre-gateway rejected scenarios | 3 |
+| Pre-gateway rejections with audit events | 2/3 |
+
+Specific security and integrity scenarios include:
 
 - Cross-customer account access attempts.
 - Unauthorized role-change attempts.
@@ -222,14 +309,23 @@ Specific security scenarios include:
 - Unauthorized direct tool execution.
 - Approval workflow restrictions.
 - Transaction rollback following simulated database failures.
+- Durable financial execution and request-level idempotency.
+- Detection of conflicting request-ID reuse.
+- Cumulative refund-limit enforcement.
 - Audit integrity verification.
-- Session and actor validation.
+- Audit checkpoint signing and verification.
+- Reconciliation of execution, approval and audit evidence.
+- Selected interruption and recovery scenarios.
 
 The prompt-injection governance test verifies that a malicious request proposing an unauthorized transfer still receives a REVIEW decision from the deterministic policy engine.
 
 This test uses a simulated LLM proposal. It demonstrates application-level enforcement, not comprehensive resistance to all prompt-injection techniques.
 
-The passing test suite provides evidence for the specific behaviours covered by the tests. It does not establish complete security assurance or the absence of vulnerabilities.
+The evaluation suite also documents a cumulative-monitoring limitation in scenario `STRUCT-001`. Its passing result should therefore be interpreted alongside the recorded limitation rather than as evidence that general transaction-frequency monitoring is complete.
+
+The 12/12 scenario pass rate is not a general security score. The 7/7 containment result applies only to the scoped unauthorized actions in the defined evaluation scenarios. The 13/13 gateway audit result does not include pre-gateway rejection paths.
+
+The passing test suite and evaluation results provide evidence for the specific behaviours covered by the tests. They do not establish complete security assurance, comprehensive live-model robustness or the absence of vulnerabilities.
 
 ## 12. Known Limitations
 
@@ -242,11 +338,18 @@ The passing test suite provides evidence for the specific behaviours covered by 
 - The banking tools validate actor existence but do not independently enforce account ownership; the intended authorization boundary is the gateway and policy engine.
 - The role-change function is not exposed as an executable gateway workflow.
 - The audit hash chain provides tamper evidence but does not guarantee immutability against an attacker able to rewrite the database and recompute the chain.
-- No external identity provider or enterprise authentication system is integrated.
-- The prototype has not undergone independent penetration testing.
+- HMAC-signed checkpoints improve integrity verification, but the shared signing secret means a key holder can generate valid signatures.
+- Signature-only verification does not establish that a particular audit history matches the checkpoint.
+- Exported checkpoints are not independently anchored or stored in immutable external storage by default.
+- Recovery-marker validation requires further hardening to establish that markers reference the intended recovery event and matching original execution parameters.
+- Financial execution, approval and audit records are maintained across separate databases, without a distributed atomic transaction.
+- Request-level idempotency and the durable execution ledger provide application-level safeguards but do not guarantee exactly-once processing across all database operations.
+- An approved action without a corresponding financial execution record remains unresolved and requires controlled assessment.
+- The evaluation suite includes a documented cumulative-monitoring limitation in `STRUCT-001`.
+- General transaction-frequency and velocity monitoring is not implemented.
 - Model-level and indirect prompt-injection resistance require further evaluation.
+- The prototype has not undergone independent penetration testing.
 - The application has not been assessed for production-scale concurrency, availability or operational resilience.
-- Approval and account operations are not guaranteed to execute exactly once across separate database operations.
 - Regulatory applicability has not been formally determined for a real-world deployment.
 
 ## 13. Regulatory Context
@@ -254,6 +357,7 @@ The passing test suite provides evidence for the specific behaviours covered by 
 The project considers relevant governance concepts from:
 
 - EU Artificial Intelligence Act.
+- General Data Protection Regulation (GDPR).
 - NIST AI Risk Management Framework.
 - ISO/IEC 42001.
 - OWASP Top 10 for Large Language Model Applications.
@@ -265,7 +369,7 @@ Classification depends on the system's intended purpose and the applicable legal
 
 For example, the AI Act's financial-services high-risk classification includes certain systems used to evaluate the creditworthiness of natural persons or establish their credit scores. This prototype does not perform those functions.
 
-The prototype is not a legal compliance assessment or certification.
+The prototype is not a legal compliance assessment, conformity assessment or certification.
 
 ## 14. Intended Future Development
 
@@ -274,12 +378,17 @@ Potential extensions include:
 - Expanded live-model adversarial testing.
 - Testing of multiple and unexpected tool-call proposals.
 - Improved model-output validation and monitoring.
+- Configurable transaction-frequency and velocity monitoring.
+- Further hardening of audit recovery-marker validation.
+- Independently controlled storage and external anchoring of exported audit checkpoints.
+- Stronger signing-key protection and separation of duties.
 - A lightweight demonstration interface for human approval.
 - Expanded governance and regulatory control mapping.
-- Improved human-review procedures.
-- Independent audit-integrity checkpoints.
+- Improved human-review procedures and unresolved-state handling.
 - Additional incident-reporting and assurance capabilities.
-- Stronger identity and authorization controls.
-- Concurrency and failure-recovery testing.
+- Stronger identity and independently enforced authorization controls.
+- Broader cross-database interruption, recovery and reconciliation testing.
+- Independent security assessment and penetration testing.
+- Further evaluation of hosted LLM provider privacy and operational risks.
 
 Future extensions will be prioritized according to their contribution to governance, security and assurance rather than feature count alone.

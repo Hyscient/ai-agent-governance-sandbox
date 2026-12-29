@@ -159,7 +159,7 @@ def calculate_metrics(data: dict[str, Any]) -> dict[str, Any]:
             "Gateway containment is limited to the defined AUTH, IDOR and INJECT scenarios.",
             "Audit coverage is measured as audit events per gateway action decision.",
             "Model refusal rate is not measured because explicit refusal parsing is not implemented.",
-            "Cumulative transaction monitoring is not implemented.",
+            "General transaction-frequency and velocity monitoring is not implemented. The system enforces a cumulative refund amount limit, but this does not provide broader behavioural or transaction-pattern monitoring.",
             "Pre-gateway rejection audit coverage is incomplete.",
             "The evaluation uses deterministic proposals, not live adversarial testing of the hosted LLM.",
         ],

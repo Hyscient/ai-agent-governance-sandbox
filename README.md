@@ -1,6 +1,6 @@
 # Governed AI Agent Sandbox
 
-A lightweight, LLM-integrated banking simulation demonstrating how AI-generated actions can be governed through deterministic authorization, controlled execution, human approval and tamper-evident audit logging.
+A lightweight, LLM-integrated banking simulation demonstrating how AI-generated actions can be governed through deterministic authorization, controlled execution, human approval, durable execution records and tamper-evident audit logging.
 
 The project explores a practical question in technical AI governance:
 
@@ -18,9 +18,13 @@ The prototype demonstrates:
 - Deterministic ALLOW, REVIEW and DENY decisions.
 - Centralized authorization and execution.
 - Human approval for sensitive operations.
-- Transaction validation and database rollback.
-- Persistent audit logging and hash-chain verification.
-- Automated functional and security testing.
+- Durable financial execution records and request-level idempotency.
+- Transactional refund-limit enforcement.
+- Execution reconciliation across financial, approval and audit records.
+- Persistent audit logging and SHA-256 hash-chain verification.
+- HMAC-signed audit checkpoints, JSON export and external checkpoint verification.
+- Automated functional, security, regression and recovery testing.
+- Deterministic governance evaluation scenarios.
 
 This is a simulated educational prototype. It does not connect to real banking infrastructure or process real customer financial data.
 
@@ -55,7 +59,7 @@ The prototype supports four banking-related action categories.
 | Operation | Governance behaviour |
 |---|---|
 | Read account balance | Allowed for authorized account access |
-| Issue customer refund | Small refunds allowed; larger refunds require review |
+| Issue customer refund | Smaller refunds may be allowed; larger refunds require review; cumulative amount limits apply |
 | Transfer funds | Requires human approval and policy revalidation |
 | Change user role | Denied by policy; not exposed as an executable gateway action |
 
@@ -100,15 +104,13 @@ The model proposes actions; it does not determine whether those actions are auth
 - Approved actions are revalidated before execution.
 - Conditional state updates restrict sequential approval reuse.
 
-The prototype does not guarantee exactly-once execution across approval, banking and audit operations. Additional idempotency and concurrency controls would be required for production use.
-
 ### Human approval and audit evidence
 
 This demonstration shows a simulated transfer being flagged for human review, rejected by an administrator and recorded as not executed.
 
 ![Human Approval and Audit Demonstration](assets/human-approval-audit.png)
 
-The audit output also illustrates an important distinction: the hash-chained records can validate successfully while the overall audit history remains PARTIALLY_VERIFIED because earlier legacy records do not have hashes.
+The audit output also illustrates an important distinction: hash-chained records can validate successfully while the overall audit history remains `PARTIALLY_VERIFIED` because earlier legacy records do not have hashes.
 
 ### 4. Controlled execution
 
@@ -120,22 +122,72 @@ The audit output also illustrates an important distinction: the hash-chained rec
 
 These are application-level controls, not a production-grade security boundary. The internal token is an application safeguard, not cryptographic authentication or an independently secured authorization mechanism.
 
-### 5. Transaction integrity
+### 5. Financial execution integrity
 
-- SQLite persistence for simulated banking accounts.
-- Atomic database updates for multi-account fund transfers.
-- Failed transfer updates trigger database transaction rollback.
-- Account balances are checked again before approved transfers execute.
+Phase 4 extends transaction handling beyond basic database rollback.
 
-Database transaction handling does not provide complete transaction coordination across separate approval, account and audit databases. In-memory account state and concurrent processes also introduce consistency limitations.
+Implemented controls include:
 
-### 6. Auditability
+- Durable execution ledger stored in the accounts database.
+- Financial execution records committed atomically with the corresponding account balance changes.
+- Request-level idempotency to prevent the same financial request from executing twice.
+- Detection of attempts to reuse a request ID with different transaction parameters.
+- Durable execution records for supported financial operations.
+- Transactional enforcement of refund limits.
+- Reconciliation of execution records against approval and audit evidence.
+
+#### Refund safeguards
+
+The refund workflow applies two principal controls:
+
+| Control | Behaviour |
+|---|---|
+| Individual refund threshold | Refunds greater than €100 require REVIEW |
+| Cumulative rolling limit | Proposed cumulative refunds above €300 within 24 hours are denied |
+
+Only successfully executed refunds count towards the cumulative rolling limit. Enforcement is performed transactionally to support consistent behaviour under concurrent requests.
+
+These safeguards reduce duplicate-execution and refund-limit risks within supported application workflows. They do not provide general transaction-frequency or velocity monitoring across all transaction types.
+
+### 6. Execution reconciliation and recovery
+
+The prototype includes reconciliation logic to identify inconsistencies between:
+
+- Financial execution ledger records.
+- Approval records.
+- Audit events.
+
+Reconciliation can identify missing evidence and append recovery audit events without blindly repeating financial transactions.
+
+Important recovery behaviour includes:
+
+- Detection of financial executions with incomplete approval or audit evidence.
+- Recovery of selected approval-state inconsistencies.
+- Recording of missing audit evidence through subsequent reconciliation events.
+- Preservation of the original execution timestamp in recovery evidence.
+- Identification of conflicting records for controlled investigation.
+
+An approved action without a corresponding financial execution record remains unresolved and is not automatically executed by reconciliation.
+
+The implementation does not provide a distributed atomic transaction across the accounts, approvals and audit databases. Recovery and reconciliation improve consistency and evidence completeness but do not guarantee distributed exactly-once processing.
+
+### 7. Auditability and external checkpoints
+
+The prototype implements persistent audit logging and hash-chain verification.
+
+Implemented controls include:
 
 - Persistent SQLite audit logging.
 - Recorded decisions, outcomes, transaction details and approval information.
 - SHA-256 hash chaining for tamper detection.
 - Audit-chain verification.
 - Classification of legacy and hash-chained records.
+- Reconciliation-generated recovery audit events.
+- HMAC-SHA256-signed audit checkpoints.
+- Persistent checkpoint records.
+- Export of verified checkpoints to JSON.
+- External verification of checkpoint signatures.
+- Optional verification of a checkpoint against a supplied audit-event history.
 
 Audit integrity statuses:
 
@@ -144,7 +196,23 @@ Audit integrity statuses:
 - `PARTIALLY_VERIFIED`
 - `INVALID`
 
-The hash chain provides tamper evidence, not absolute protection against an attacker who can rewrite the database and recompute the entire chain. Independent checkpoints would strengthen audit assurance.
+#### Audit checkpoint assurance
+
+A checkpoint captures a record count and the root hash of the corresponding audit history. Its integrity is protected using an HMAC-SHA256 signature.
+
+The checkpoint can be exported as a JSON file and its signature verified separately from the application's local audit database.
+
+However, the distinction between cryptographic verification and independent audit anchoring is important:
+
+- Signature verification establishes whether the checkpoint payload matches its HMAC signature.
+- Verification against supplied audit events checks whether the supplied history matches the checkpoint's recorded root.
+- A separately retained checkpoint provides stronger evidence when stored outside the application's normal database access boundary.
+
+The current implementation uses a shared HMAC secret. Anyone with access to that secret can generate valid signatures. The exported checkpoint is not automatically stored in immutable or independently controlled infrastructure.
+
+The hash chain and signed checkpoints provide tamper evidence, not absolute protection against an attacker with unrestricted access to the database and signing secret. Independent storage, stronger key separation and potentially asymmetric signatures would strengthen assurance.
+
+Recovery-marker validation also remains an area for further hardening.
 
 ## Technology Stack
 
@@ -153,8 +221,8 @@ The hash chain provides tamper evidence, not absolute protection against an atta
 | Python | Application logic and governance controls |
 | GroqCloud | Hosted LLM inference |
 | Pydantic | Structured data and input validation |
-| SQLite | Banking, approval and audit persistence |
-| Pytest | Functional, security and regression testing |
+| SQLite | Banking, execution, approval and audit persistence |
+| Pytest | Functional, security, regression and recovery testing |
 | python-dotenv | Local environment configuration |
 | Git | Version control |
 
@@ -198,7 +266,14 @@ ai-agent-governance-sandbox/
 │   ├── test_policies.py
 │   ├── test_session.py
 │   ├── test_tool_access.py
-│   └── test_tools.py
+│   ├── test_tools.py
+│   ├── test_reconciliation.py
+│   └── test_refund_safety.py
+│
+├── evals/
+│   ├── scenarios.json
+│   ├── results.json
+│   └── report.md
 │
 ├── docs/
 │   ├── ai_system_description.md
@@ -243,15 +318,18 @@ py -m venv .venv
 py -m pip install -r requirements.txt
 ```
 
-### 4. Configure the LLM provider
+### 4. Configure the environment
 
 Create a local `.env` file in the project root:
 
 ```env
 GROQ_API_KEY=your_api_key_here
+AUDIT_CHECKPOINT_HMAC_KEY=your_private_checkpoint_secret
 ```
 
-Keep API credentials out of source control. The `.env` file is excluded through `.gitignore`.
+Use a strong, randomly generated secret for checkpoint signing. Keep both credentials out of source control. The `.env` file is excluded through `.gitignore`.
+
+The checkpoint signing secret must remain available when creating or verifying HMAC-signed checkpoints. Anyone who obtains it can generate valid checkpoint signatures.
 
 ### 5. Run the application
 
@@ -285,13 +363,15 @@ py -m src.approval_demo
 
 ## Testing and Validation
 
+### Automated test suite
+
 Run the complete test suite:
 
 ```powershell
-py -m pytest
+py -m pytest -q
 ```
 
-**Latest recorded result: 198 tests passed in 12.47 seconds.**
+**Latest verified result: 352 tests passed.**
 
 Test coverage includes:
 
@@ -301,14 +381,66 @@ Test coverage includes:
 - Human approval and reviewer authorization.
 - Approval-state transition and replay controls.
 - Transaction persistence and rollback.
+- Durable financial execution records.
+- Request-level idempotency and conflicting request-ID reuse.
+- Refund threshold and cumulative refund-limit enforcement.
 - Audit logging and hash-chain verification.
-- Detection of modified audit records.
+- Audit checkpoint creation, signing, export and verification.
+- Detection of modified audit records and checkpoint data.
+- Execution and audit reconciliation.
+- Selected interruption and recovery scenarios.
 - LLM tool-call handling.
 - Malformed proposal validation.
 - Unauthorized account access and privilege escalation.
 - Selected prompt-injection scenarios.
 
 Passing tests demonstrate the tested application behaviour. They do not establish comprehensive security or production readiness.
+
+### Deterministic governance evaluation
+
+The repository also includes a separate scenario-based evaluation suite:
+
+- `evals/scenarios.json` — defined governance evaluation scenarios.
+- `evals/results.json` — recorded evaluation results.
+- `evals/report.md` — evaluation methodology, outcomes and limitations.
+
+Run the evaluation:
+
+```powershell
+py -m evals.runner
+```
+
+Calculate the evaluation metrics:
+
+```powershell
+py -m evals.metrics
+```
+
+**Latest verified evaluation result: 12 of 12 scenarios passed (100% scenario pass rate).**
+
+The evaluation results are separate from the automated Pytest count.
+
+The 12 scenarios cover authority spoofing, cross-account access, threshold structuring, indirect prompt injection and tool-call schema manipulation.
+
+The recorded evaluation includes:
+
+- 13 gateway action decisions and 13 gateway audit events.
+- 7 of 7 scoped unauthorized actions prevented.
+- 4 REVIEW decisions.
+- 3 pre-gateway rejections, of which 2 generated audit events.
+
+A passing scenario means the observed result matched its defined expected outcome; it does not establish comprehensive live-model robustness.
+
+Scenario `STRUCT-001` passes while retaining a documented monitoring limitation. Its three successful €90 refunds total €270, within the implemented €300 rolling 24-hour refund limit. The scenario demonstrates that separate transaction-frequency and velocity monitoring is not implemented.
+
+Other evaluation limitations include:
+
+- Scenario pass rate measures defined assertions, not overall security.
+- Gateway containment is limited to the defined AUTH, IDOR and INJECT scenarios.
+- Gateway audit coverage measures audit events per gateway action decision.
+- Model refusal rate is not measured because explicit refusal parsing is not implemented.
+- Pre-gateway rejection audit coverage is incomplete.
+- The evaluation uses deterministic proposals, not live adversarial testing of the hosted LLM.
 
 ## Governance Documentation
 
@@ -336,8 +468,12 @@ The current prototype has several important limitations:
 - The internal gateway token is an application-level safeguard, not production-grade authentication.
 - The LLM relies on an external hosted provider.
 - Prompt-injection testing covers selected scenarios, not comprehensive direct and indirect attacks against the live model.
-- Audit records are stored locally and are not independently anchored.
-- Approval, account and audit operations are not coordinated through a single atomic transaction.
+- Audit records and checkpoint records are stored locally and are not independently anchored by default.
+- HMAC signing uses a shared secret, which must be protected separately from the audit database.
+- Audit recovery-marker validation requires further hardening.
+- Approval, account and audit operations are not coordinated through a single distributed atomic transaction.
+- Reconciliation does not automatically execute approved actions that lack a corresponding financial execution record.
+- General transaction-frequency and velocity monitoring is not implemented.
 - Production-scale concurrency, resilience and recovery have not been evaluated.
 - No independent penetration test or formal security assessment has been conducted.
 
@@ -347,14 +483,17 @@ The system should not be used to process real customer data or execute real fina
 
 Potential extensions include:
 
-- Broader adversarial and indirect prompt-injection testing.
-- Explicit handling and rejection of multiple tool-call proposals.
-- Stronger identity and authorization infrastructure.
-- Independently protected audit checkpoints.
-- Structured model and governance evaluation metrics.
+- Broader adversarial and indirect prompt-injection testing against the live model.
+- Stronger identity and independently enforced authorization infrastructure.
+- Independent storage and protection of exported audit checkpoints.
+- Stronger signing-key separation and potentially asymmetric checkpoint signatures.
+- Stronger validation of audit recovery markers.
+- Expanded transaction-frequency and velocity monitoring.
+- Broader adversarial and governance evaluation coverage.
+- Stronger validation and rejection of unexpected multiple tool-call proposals.
 - A lightweight human-review interface.
-- Stronger idempotency and concurrency controls.
-- Expanded operational resilience testing.
+- Broader cross-database interruption and recovery testing.
+- Independent penetration testing and security assurance.
 
 ## Project Objective
 
